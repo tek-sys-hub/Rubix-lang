@@ -25,12 +25,8 @@ if [ "$REBUILD" -eq 1 ]; then
 fi
 
 RUN_IMMEDIATELY=0
-COMPILE_ONLY=0
 DEBUG_MODE=0
-TARGET="linux"
 OUTPUT_NAME=""
-SOURCES=()
-OBJECTS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -39,7 +35,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -c)
-            COMPILE_ONLY=1
+            echo "[Rubix] Note: -c (compile to object) not needed - built-in linker produces executable directly"
             shift
             ;;
         -g|--debug)
@@ -60,23 +56,20 @@ while [ $# -gt 0 ]; do
             ;;
         -h|--help)
             echo "Rubix (.ix) Universal Native Compiler Driver"
-            echo "Usage: ./rubixc [options] <source.ix | object.o ...> [-o output]"
+            echo "Usage: ./rubixc [options] <source.ix> [-o output]"
             echo ""
             echo "Options:"
             echo "  -r, --run          Compile and immediately execute the binary"
-            echo "  -c                 Compile to object file (.o) only, do not link"
-            echo "  -g, --debug        Generate full DWARF debug info for gdb/lldb"
-            echo "  -t, --target <os>  Target platform: linux (default), windows, or macos"
-            echo "  -o <name>          Specify output binary/object name"
+            echo "  -c                 Compile only (no-op, built-in linker always produces executable)"
+            echo "  -g, --debug        Generate debug info (not yet implemented)"
+            echo "  -o <name>          Specify output binary name"
             echo "  -h, --help         Display this help message"
+            echo ""
+            echo "Note: Built-in assembler and ELF64 linker replace external as/ld."
             exit 0
             ;;
         *.ix)
-            SOURCES+=("$1")
-            shift
-            ;;
-        *.o)
-            OBJECTS+=("$1")
+            SOURCE_FILE="$1"
             shift
             ;;
         *)
@@ -88,99 +81,30 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if [ ${#SOURCES[@]} -eq 0 ] && [ ${#OBJECTS[@]} -eq 0 ]; then
-    echo "Usage: ./rubixc [options] <source.ix | object.o ...> [-o output]"
+if [ -z "$SOURCE_FILE" ]; then
+    echo "Usage: ./rubixc [options] <source.ix> [-o output]"
     echo "Try './rubixc --help' for all options."
     exit 1
 fi
 
-AS_FLAGS=""
-if [ "$DEBUG_MODE" -eq 1 ]; then
-    AS_FLAGS="-g"
-fi
+# Step 1: Compile .ix source to native ELF64 executable (built-in assembler + linker)
+BASE="$(basename "$SOURCE_FILE" .ix)"
+OUT_BIN="${OUTPUT_NAME:-$BASE}"
 
-# Step 1: Compile any .ix sources into .o objects
-TMP_CREATED_OBJS=()
-TMP_CREATED_ASMS=()
+"$COMPILER" "$SOURCE_FILE" "$OUT_BIN"
+chmod +x "$OUT_BIN"
 
-for src in "${SOURCES[@]}"; do
-    base="$(basename "$src" .ix)"
-    asm_file="${base}.s"
-    obj_file="${base}.o"
-    
-    "$COMPILER" "$src" "$asm_file"
-    as $AS_FLAGS "$asm_file" -o "$obj_file"
-    TMP_CREATED_ASMS+=("$asm_file")
-    
-    if [ "$COMPILE_ONLY" -eq 1 ]; then
-        if [ -n "$OUTPUT_NAME" ] && [ ${#SOURCES[@]} -eq 1 ]; then
-            mv "$obj_file" "$OUTPUT_NAME"
-            echo "[Rubix] Compiled object: $OUTPUT_NAME"
-        else
-            echo "[Rubix] Compiled object: $obj_file"
-        fi
-        rm -f "$asm_file"
-    else
-        OBJECTS+=("$obj_file")
-        TMP_CREATED_OBJS+=("$obj_file")
-    fi
-done
+echo "[Rubix] Successfully generated native ELF64 executable: $OUT_BIN"
 
-if [ "$COMPILE_ONLY" -eq 1 ]; then
-    rm -f "${TMP_CREATED_ASMS[@]}"
-    exit 0
-fi
-
-# Step 2: Determine output executable name
-FIRST_SRC="${SOURCES[0]:-${OBJECTS[0]}}"
-DEFAULT_BASE="$(basename "$FIRST_SRC" .ix)"
-DEFAULT_BASE="$(basename "$DEFAULT_BASE" .o)"
-OUT_BIN="${OUTPUT_NAME:-$DEFAULT_BASE}"
-
-# Step 3: Link according to target platform
-if [ "$TARGET" = "windows" ] || [ "$TARGET" = "win" ] || [ "$TARGET" = "win64" ]; then
-    case "$OUT_BIN" in
-        *.exe) ;;
-        *) OUT_BIN="${OUT_BIN}.exe" ;;
-    esac
-    ld -m i386pep --image-base 0x400000 -e _start_windows "${OBJECTS[@]}" -o "$OUT_BIN"
-    echo "[Rubix] Successfully generated Windows PE64 executable: $OUT_BIN"
-elif [ "$TARGET" = "macos" ] || [ "$TARGET" = "darwin" ]; then
-    echo "[Rubix] Emitting macOS Mach-O binary..."
-    # If a Mach-O cross linker is available, use it; otherwise provide object
-    if which x86_64-apple-darwin-ld >/dev/null 2>&1; then
-        x86_64-apple-darwin-ld -e _start_macos "${OBJECTS[@]}" -o "$OUT_BIN"
-        echo "[Rubix] Successfully linked macOS binary: $OUT_BIN"
-    else
-        echo "[Rubix] Note: Darwin cross-linker not installed on host. Emitted multi-OS object: ${OBJECTS[*]}"
-    fi
-else
-    # Linux native ELF64 linking with zero libc dependencies
-    ld "${OBJECTS[@]}" -o "$OUT_BIN"
-    echo "[Rubix] Successfully generated native ELF64 executable: $OUT_BIN"
-fi
-
-# Clean up temporary assembly and intermediate object files
-rm -f "${TMP_CREATED_ASMS[@]}" "${TMP_CREATED_OBJS[@]}"
-
-# Step 4: Run immediately if requested
+# Step 2: Run immediately if requested
 if [ "$RUN_IMMEDIATELY" -eq 1 ]; then
-    if [ "$TARGET" = "windows" ] || [ "$TARGET" = "win" ]; then
-        if which wine >/dev/null 2>&1; then
-            echo "[Rubix] Running via Wine: wine ./$OUT_BIN"
-            wine "./$OUT_BIN"
-        else
-            echo "[Rubix] Target is Windows PE binary: $OUT_BIN (run on Windows or install Wine to run locally)"
-        fi
-    else
-        echo "[Rubix] Running ./$OUT_BIN :"
-        echo "----------------------------------------"
-        set +e
-        "./$OUT_BIN"
-        EXIT_CODE=$?
-        set -e
-        echo "----------------------------------------"
-        echo "[Rubix] Exited with status: $EXIT_CODE"
-        exit $EXIT_CODE
-    fi
+    echo "[Rubix] Running ./$OUT_BIN :"
+    echo "----------------------------------------"
+    set +e
+    "./$OUT_BIN"
+    EXIT_CODE=$?
+    set -e
+    echo "----------------------------------------"
+    echo "[Rubix] Exited with status: $EXIT_CODE"
+    exit $EXIT_CODE
 fi

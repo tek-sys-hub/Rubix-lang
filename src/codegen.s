@@ -383,8 +383,109 @@ str_fsetne:       .string "    mov rax, 0\n"
 str_int_to_float_rax: .string "    cvtsi2sd xmm0, rax\n"
 str_float_to_int_rax: .string "    cvttsd2si rax, xmm0\n"
 
-msg_err_emit_overflow:   .string "Output assembly buffer overflow"
 msg_err_rodata_overflow: .string "Rodata buffer overflow"
+
+.text
+# Machine code emission functions called by parser.s directly
+emit_push_rbp:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 5
+    call emit_push_reg
+    mov rsp, rbp
+    pop rbp
+    ret
+
+emit_pop_rbp:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 5
+    call emit_pop_reg
+    mov rsp, rbp
+    pop rbp
+    ret
+
+emit_mov_rbp_rsp:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 5
+    mov rsi, 4
+    call emit_mov_reg_reg
+    mov rsp, rbp
+    pop rbp
+    ret
+
+emit_mov_rsp_rbp:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 4
+    mov rsi, 5
+    call emit_mov_reg_reg
+    mov rsp, rbp
+    pop rbp
+    ret
+
+emit_sub_rsp_imm:
+    push rbp
+    mov rbp, rsp
+    mov rax, 0x48
+    call emit_byte
+    mov rax, 0x81
+    call emit_byte
+    mov rax, 0xEC
+    call emit_byte
+    mov rsi, rdi
+    call emit_u32
+    mov rsp, rbp
+    pop rbp
+    ret
+
+emit_mov_rax_imm:
+    push rbp
+    mov rbp, rsp
+    mov rax, 0x48
+    call emit_byte
+    mov rax, 0xC7
+    call emit_byte
+    mov rax, 0xC0
+    call emit_byte
+    mov rsi, rdi
+    call emit_u32
+    mov rsp, rbp
+    pop rbp
+    ret
+
+emit_ret_code:
+    push rbp
+    mov rbp, rsp
+    call emit_ret
+    mov rsp, rbp
+    pop rbp
+    ret
+
+emit_syscall_code:
+    push rbp
+    mov rbp, rsp
+    call emit_syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+
+emit_cqo_code:
+    push rbp
+    mov rbp, rsp
+    call emit_cqo
+    mov rsp, rbp
+    pop rbp
+    ret
+
+emit_cdq_code:
+    push rbp
+    mov rbp, rsp
+    call emit_cdq
+    mov rsp, rbp
+    pop rbp
+    ret
 
 # ==============================================================================
 # Rubix Arithmetic Specification:
