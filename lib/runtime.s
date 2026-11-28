@@ -1223,3 +1223,12 @@ win_fn_CreateFileA:   .quad 0
 win_fn_CloseHandle:   .quad 0
 rubix_arena_ptr:      .quad 0
 rubix_arena_end:      .quad 0
+
+# ==============================================================================
+# ARM64 (AArch64) Runtime Note:
+# When targeting `-t arm64`, AArch64 Linux runtime equivalents of all functions
+# above (using X0-X7 args, X8 syscall IDs: read=63, write=64, openat=56,
+# close=57, exit=93, munmap=215, mmap=222, socket=198..208, and SVC #0) are
+# emitted directly as native 32-bit AArch64 machine code by src/arm64_runtime.s
+# (reference AArch64 source in lib/runtime_arm64.s).
+# ==============================================================================

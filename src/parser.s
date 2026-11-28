@@ -273,6 +273,9 @@ parse_program:
     # Pre-collect all struct declarations across all files and imports
     call collect_structs
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prog_loop
+
     # Emit assembly header
     lea rdi, [str_header]
     call emit_cstr
@@ -538,7 +541,12 @@ parse_fn:
     mov rdi, r10
     pop rsi                 # param type_id
     mov rdx, [fn_params_extra_buf + r15*8]
+    push r10
     call symtab_set_type
+    pop r10
+
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_pfn_spill_arm64
 
     # Param register or stack for params 7-12
     cmp r15, 6
@@ -580,6 +588,28 @@ parse_fn:
     call emit_cstr
     call emit_nl
     jmp .L_pfn_spill_next
+
+.L_pfn_spill_arm64:
+    cmp r15, 8
+    jge .L_pfn_spill_arm64_stack
+    mov rdi, r15            # X0..X7
+    mov rsi, r10            # local offset
+    call a64_emit_store_local
+    jmp .L_pfn_spill_next
+.L_pfn_spill_arm64_stack:
+    mov rax, r15
+    sub rax, 8
+    shl rax, 3
+    add rax, 16             # [X29 + 16 + (r15 - 8)*8]
+    mov edi, 9              # X9
+    mov esi, 29             # X29
+    mov rdx, rax
+    push r10
+    call a64_emit_ldr_uimm
+    pop rsi                 # local offset
+    mov edi, 9              # X9
+    call a64_emit_store_local
+
 .L_pfn_store_param:
 .L_pfn_spill_next:
     inc r15
@@ -627,6 +657,9 @@ parse_fn:
 .L_pfn_frame_ok:
     push rax                # save frame_size
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_pfn_arm64_emit_fn
+
     # Emit: .global <name>\n<name>:\n
     lea rdi, [str_global]
     call emit_cstr
@@ -641,10 +674,7 @@ parse_fn:
     lea rdi, [str_colon_nl]
     call emit_cstr
 
-    # Emit dynamic prologue:
-    #     push rbp
-    #     mov rbp, rsp
-    #     sub rsp, {frame_size}
+    # Emit dynamic x86-64 prologue
     lea rdi, [str_push_mov_rbp]
     call emit_cstr
     pop rax                 # frame_size
@@ -659,6 +689,31 @@ parse_fn:
     # Function epilogue (default return 0)
     lea rdi, [str_fn_epilogue]
     call emit_cstr
+    jmp .L_pfn_epilogue_done
+
+.L_pfn_arm64_emit_fn:
+    # Define function symbol at current out_buffer offset
+    mov rdi, r12
+    mov rsi, r13
+    call a64_define_sym
+
+    # Emit ARM64 dynamic prologue (aligns frame_size to 16 bytes)
+    pop rdi                 # frame_size
+    call a64_emit_prologue
+
+    # Shift all labels & fixups recorded inside fn_body_buf by current out_len
+    mov rdi, [out_len]
+    call a64_flush_fn_body_offsets
+
+    # Copy buffered ARM64 machine code body into out_buffer
+    lea rdi, [fn_body_buf]
+    mov rsi, [fn_body_len]
+    call emit_str
+
+    # Default return 0 epilogue
+    call a64_emit_fallthrough_epilogue
+
+.L_pfn_epilogue_done:
 
     # Check if this function is "main"
     mov rdi, r12
@@ -670,8 +725,38 @@ parse_fn:
     jne .L_pfn_finish
 
     # Emit _start entry wrapper
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_pfn_arm64_start
     lea rdi, [str_start_entry]
     call emit_cstr
+    jmp .L_pfn_finish
+
+.L_pfn_arm64_start:
+    lea rdi, [str_start_label]
+    call a64_define_cstr
+    # Capture Linux AArch64 argc = [sp], argv = sp + 8
+    mov edi, 0xF94003E0     # ldr x0, [sp]
+    call arm64_emit_u32
+    mov edi, 1
+    lea rsi, [str_argc_sym]
+    call a64_emit_adrp_add_cstr
+    mov edi, 0xF9000020     # str x0, [x1]
+    call arm64_emit_u32
+
+    mov edi, 0x910023E0     # add x0, sp, #8
+    call arm64_emit_u32
+    mov edi, 1
+    lea rsi, [str_argv_sym]
+    call a64_emit_adrp_add_cstr
+    mov edi, 0xF9000020     # str x0, [x1]
+    call arm64_emit_u32
+
+    mov edi, 0xAA1F03FD     # mov x29, xzr
+    call arm64_emit_u32
+    lea rdi, [str_main_name]
+    call a64_emit_bl_cstr
+    lea rdi, [str_sys_exit_sym]
+    call a64_emit_b_cstr
 
 .L_pfn_finish:
     pop r15
@@ -718,6 +803,8 @@ emit_loc_directive:
     push rbp
     mov rbp, rsp
     push rbx
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_eld_done
     call get_cur_tok_ptr
     mov rbx, [rax + 24]     # token line
     cmp rbx, 0
@@ -785,14 +872,21 @@ parse_statement:
 
 .L_stmt_break:
     call advance_token      # skip 'break'
-    # emit "    jmp .L_loop_end_{current_break_label}\n"
     call get_current_break_label
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_break_arm64
     push rax
     lea rdi, [str_jmp_loop_end]
     call emit_cstr
     pop rax
     call emit_int
     call emit_nl
+    jmp .L_break_semi
+.L_break_arm64:
+    lea rdi, [str_label_loop_end]
+    mov rsi, rax
+    call a64_emit_b_id_label
+.L_break_semi:
     # expect semicolon (optional)
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
@@ -803,14 +897,21 @@ parse_statement:
 
 .L_stmt_continue:
     call advance_token      # skip 'continue'
-    # emit "    jmp .L_loop_{current_continue_label}\n"
     call get_current_continue_label
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_continue_arm64
     push rax
     lea rdi, [str_jmp_loop_start]
     call emit_cstr
     pop rax
     call emit_int
     call emit_nl
+    jmp .L_continue_semi
+.L_continue_arm64:
+    lea rdi, [str_label_loop]
+    mov rsi, rax
+    call a64_emit_b_id_label
+.L_continue_semi:
     # expect semicolon (optional)
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
@@ -950,7 +1051,10 @@ parse_statement:
     call symtab_set_type
     mov QWORD PTR [cur_var_struct_entry], 0 # clear after storing
 
-    # emit "    mov QWORD PTR [rbp - {offset}], rax\n"
+    # emit store: x86-64: mov QWORD PTR [rbp - offset], rax
+    # ARM64: store X0 to [X29 - r15]
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_let_arm64_store
     push r15
     lea rdi, [str_mov_qword_rbp]
     call emit_cstr
@@ -958,6 +1062,14 @@ parse_statement:
     call emit_int
     lea rdi, [str_close_bracket_rax]
     call emit_cstr
+    jmp .L_let_store_done
+
+.L_let_arm64_store:
+    xor edi, edi            # X0 = value register
+    mov rsi, r15            # positive frame offset
+    call a64_emit_store_local
+
+.L_let_store_done:
 
     # optional semicolon
     call get_cur_tok_ptr
@@ -989,13 +1101,27 @@ parse_statement:
     jmp .L_stmt_ret_emit
 
 .L_stmt_ret_zero:
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_ret_zero_arm64
     lea rdi, [str_xor_rax_rax]
     call emit_cstr
+    jmp .L_stmt_ret_emit
+
+.L_ret_zero_arm64:
+    xor edi, edi
+    call arm64_emit_mov_xzr
 
 .L_stmt_ret_emit:
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_ret_arm64_epi
     lea rdi, [str_ret_code]
     call emit_cstr
+    jmp .L_ret_done
 
+.L_ret_arm64_epi:
+    call a64_emit_ret_epilogue
+
+.L_ret_done:
     # optional semicolon
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
@@ -1019,22 +1145,27 @@ parse_statement:
     mov [label_ctr], rax
     mov r13, rax # end label
 
-    # parse condition into rax
     call parse_expr
 
-    # emit "    cmp rax, 0\n    je .L_else_{r12}\n"
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_if_arm64_cond
     lea rdi, [str_cmp_rax_zero_je]
     call emit_cstr
     mov rax, r12
     call emit_int
     call emit_nl
+    jmp .L_if_cond_done
 
-    # expect '{'
+.L_if_arm64_cond:
+    lea rdi, [str_label_else]
+    mov rsi, r12
+    call a64_emit_cbz_x0_id_label
+
+.L_if_cond_done:
     mov rdi, TOK_LBRACE
     lea rsi, [msg_err_expected_lbrace]
     call expect_tok
 
-    # Enter block scope
     call scope_enter
 
 .L_stmt_if_then_loop:
@@ -1053,17 +1184,16 @@ parse_statement:
     lea rsi, [msg_err_expected_rbrace]
     call expect_tok
 
-    # Exit block scope
     call scope_exit
 
-    # check if 'else' exists
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
     cmp rbx, TOK_ELSE
     jne .L_stmt_if_no_else
 
-    # has else: emit "    jmp .L_end_{r13}\n.L_else_{r12}:\n"
     call advance_token      # skip 'else'
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_if_else_jmp_arm64
     lea rdi, [str_jmp_end]
     call emit_cstr
     mov rax, r13
@@ -1076,23 +1206,30 @@ parse_statement:
     call emit_int
     lea rdi, [str_colon_nl]
     call emit_cstr
+    jmp .L_if_else_labels
 
-    # check if 'else if'
+.L_if_else_jmp_arm64:
+    lea rdi, [str_label_end]
+    mov rsi, r13
+    call a64_emit_b_id_label
+    lea rdi, [str_label_else]
+    mov rsi, r12
+    call a64_define_id_label
+
+.L_if_else_labels:
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
     cmp rbx, TOK_IF
     jne .L_stmt_if_else_block
 
-    call parse_statement   # parse the chained 'if'
+    call parse_statement
     jmp .L_stmt_if_emit_end
 
 .L_stmt_if_else_block:
-    # expect '{'
     mov rdi, TOK_LBRACE
     lea rsi, [msg_err_expected_lbrace]
     call expect_tok
 
-    # Enter else block scope
     call scope_enter
 
 .L_stmt_if_else_loop:
@@ -1111,10 +1248,11 @@ parse_statement:
     lea rsi, [msg_err_expected_rbrace]
     call expect_tok
 
-    # Exit else block scope
     call scope_exit
 
 .L_stmt_if_emit_end:
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_if_end_arm64
     lea rdi, [str_label_end]
     call emit_cstr
     mov rax, r13
@@ -1122,15 +1260,26 @@ parse_statement:
     lea rdi, [str_colon_nl]
     call emit_cstr
     jmp .L_stmt_done
+.L_if_end_arm64:
+    lea rdi, [str_label_end]
+    mov rsi, r13
+    call a64_define_id_label
+    jmp .L_stmt_done
 
 .L_stmt_if_no_else:
-    # emit ".L_else_{r12}:\n"
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_if_no_else_arm64
     lea rdi, [str_label_else]
     call emit_cstr
     mov rax, r12
     call emit_int
     lea rdi, [str_colon_nl]
     call emit_cstr
+    jmp .L_stmt_done
+.L_if_no_else_arm64:
+    lea rdi, [str_label_else]
+    mov rsi, r12
+    call a64_define_id_label
     jmp .L_stmt_done
 
 .L_stmt_if_err_eof:
@@ -1144,7 +1293,6 @@ parse_statement:
 .L_stmt_while:
     call advance_token      # skip 'while'
 
-    # Generate 2 labels: start, end
     mov rax, [label_ctr]
     add rax, 1
     mov [label_ctr], rax
@@ -1154,36 +1302,44 @@ parse_statement:
     mov [label_ctr], rax
     mov r13, rax # end label
 
-    # emit ".L_loop_{r12}:\n"
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_while_lbl_arm64
     lea rdi, [str_label_loop]
     call emit_cstr
     mov rax, r12
     call emit_int
     lea rdi, [str_colon_nl]
     call emit_cstr
+    jmp .L_while_parse_cond
+.L_while_lbl_arm64:
+    lea rdi, [str_label_loop]
+    mov rsi, r12
+    call a64_define_id_label
 
-    # parse condition into rax
+.L_while_parse_cond:
     call parse_expr
 
-    # emit "    cmp rax, 0\n    je .L_loop_end_{r13}\n"
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_while_arm64_cond
     lea rdi, [str_cmp_rax_zero_je_loop]
     call emit_cstr
     mov rax, r13
     call emit_int
     call emit_nl
+    jmp .L_while_cond_done
 
-    # expect '{'
+.L_while_arm64_cond:
+    lea rdi, [str_label_loop_end]
+    mov rsi, r13
+    call a64_emit_cbz_x0_id_label
+
+.L_while_cond_done:
     mov rdi, TOK_LBRACE
     lea rsi, [msg_err_expected_lbrace]
     call expect_tok
 
-    # Enter while block scope
     call scope_enter
 
-    # Push break/continue labels for this loop
-    mov rdi, r12      # break label = loop_end
-    mov rsi, r13      # wait, break jumps to end, continue jumps to start
-    # Actually: break -> .L_loop_end_{r13}, continue -> .L_loop_{r12}
     mov rdi, r13      # break label
     mov rsi, r12      # continue label
     call loop_enter
@@ -1204,11 +1360,11 @@ parse_statement:
     lea rsi, [msg_err_expected_rbrace]
     call expect_tok
 
-    # Exit while block scope
     call loop_exit
     call scope_exit
 
-    # emit "    jmp .L_loop_{r12}\n.L_loop_end_{r13}:\n"
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_while_jmp_arm64
     lea rdi, [str_jmp_loop]
     call emit_cstr
     mov rax, r12
@@ -1223,16 +1379,22 @@ parse_statement:
     call emit_cstr
     jmp .L_stmt_done
 
+.L_while_jmp_arm64:
+    lea rdi, [str_label_loop]
+    mov rsi, r12
+    call a64_emit_b_id_label
+    lea rdi, [str_label_loop_end]
+    mov rsi, r13
+    call a64_define_id_label
+    jmp .L_stmt_done
+
 # --- FOR STATEMENT ---
 # for (<init>; <cond>; <incr>) { <stmts> }
-# Supports empty init, empty cond (defaults true), empty incr.
-# Init: let-decl or expression. Increment: assignment or expression.
 .L_stmt_for:
     call advance_token      # skip 'for'
     sub rsp, 40             # allocate local frame for this for loop
     call scope_enter        # scope for loop-scoped variables
 
-    # Generate 3 labels: start, step, end
     mov rax, [label_ctr]
     inc rax
     mov [label_ctr], rax
@@ -1248,7 +1410,6 @@ parse_statement:
     mov [label_ctr], rax
     mov [rbp - 64], rax     # end_label (break & false cond target)
 
-    # expect '('
     mov rdi, TOK_LPAREN
     lea rsi, [msg_err_expected_lparen]
     call expect_tok
@@ -1262,7 +1423,6 @@ parse_statement:
     je .L_for_init_is_let
     cmp rbx, TOK_IDENT
     jne .L_for_init_expr
-    # Check if assignment (peek next is '=')
     mov rdi, 1
     call peek_tok_type
     cmp rax, TOK_ASSIGN
@@ -1276,12 +1436,14 @@ parse_statement:
     push r9
     call advance_token      # skip ident
     call advance_token      # skip '='
-    call parse_expr         # result in rax
+    call parse_expr         # result in rax / x0
     pop rsi                 # id_len
     pop rdi                 # id_ptr
     call symtab_find
     cmp rax, -1
     je .L_stmt_err_undef_var
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_for_init_asgn_arm64
     push rax
     lea rdi, [str_mov_qword_rbp]
     call emit_cstr
@@ -1290,11 +1452,14 @@ parse_statement:
     lea rdi, [str_close_bracket_rax]
     call emit_cstr
     jmp .L_for_init_semi
+.L_for_init_asgn_arm64:
+    xor edi, edi
+    mov rsi, rax
+    call a64_emit_store_local
+    jmp .L_for_init_semi
 
 .L_for_init_is_let:
-    # let declaration: let id [: type] = expr
     call advance_token      # skip 'let'
-    # parse ident
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
     cmp rbx, TOK_IDENT
@@ -1303,7 +1468,6 @@ parse_statement:
     push QWORD PTR [rax + 16] # id_len
     push r15                # id_ptr
     call advance_token      # skip id
-    # check optional ': type'
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
     cmp rbx, TOK_COLON
@@ -1311,14 +1475,15 @@ parse_statement:
     call advance_token      # skip ':'
     call advance_token      # skip type keyword
 .L_for_let_no_type:
-    # expect '='
     mov rdi, TOK_ASSIGN
     lea rsi, [msg_err_expected_assign]
     call expect_tok
-    call parse_expr         # result in rax
+    call parse_expr         # result in rax / x0
     pop rdi                 # id_ptr
     pop rsi                 # id_len
     call symtab_add         # rax = offset
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_for_init_let_arm64
     push rax
     lea rdi, [str_mov_qword_rbp]
     call emit_cstr
@@ -1327,10 +1492,14 @@ parse_statement:
     lea rdi, [str_close_bracket_rax]
     call emit_cstr
     jmp .L_for_init_semi
+.L_for_init_let_arm64:
+    xor edi, edi
+    mov rsi, rax
+    call a64_emit_store_local
+    jmp .L_for_init_semi
 
 .L_for_init_expr:
     call parse_expr
-    # discard expression result
     jmp .L_for_init_semi
 
 .L_for_init_empty:
@@ -1343,42 +1512,50 @@ parse_statement:
     call expect_tok
 
 .L_for_after_init:
-    # Emit start label: .L_loop_{start_label}:
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_for_start_lbl_arm64
     lea rdi, [str_label_loop]
     call emit_cstr
     mov rax, [rbp - 48]
     call emit_int
     lea rdi, [str_colon_nl]
     call emit_cstr
+    jmp .L_for_parse_cond
+.L_for_start_lbl_arm64:
+    lea rdi, [str_label_loop]
+    mov rsi, [rbp - 48]
+    call a64_define_id_label
 
-    # 2. Parse <cond>:
+.L_for_parse_cond:
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
     cmp rbx, TOK_SEMICOLON
     je .L_for_cond_empty
 
-    call parse_expr         # cond in rax
-    # emit "    cmp rax, 0\n    je .L_loop_end_{end_label}\n"
+    call parse_expr         # cond in rax / x0
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_for_cond_arm64
     lea rdi, [str_cmp_rax_zero_je_loop]
     call emit_cstr
     mov rax, [rbp - 64]
     call emit_int
     call emit_nl
     jmp .L_for_cond_semi
+.L_for_cond_arm64:
+    lea rdi, [str_label_loop_end]
+    mov rsi, [rbp - 64]
+    call a64_emit_cbz_x0_id_label
+    jmp .L_for_cond_semi
 
 .L_for_cond_empty:
-    # condition is empty -> infinite loop unless break
-
 .L_for_cond_semi:
     mov rdi, TOK_SEMICOLON
     lea rsi, [msg_err_expected_semi]
     call expect_tok
 
-    # 3. Record <step> tokens start position
     mov rax, [cur_tok_idx]
     mov [rbp - 72], rax
 
-    # Scan forward to matching ')'
     xor rcx, rcx            # paren nesting level = 0
 .L_for_scan_step:
     call get_cur_tok_ptr
@@ -1403,24 +1580,18 @@ parse_statement:
     jmp .L_for_scan_step
 
 .L_for_step_found_rparen:
-    # cur_tok_idx is at the closing ')' of the for header
     mov rax, [cur_tok_idx]
     mov [rbp - 80], rax
-
     call advance_token      # skip ')'
 
-    # expect '{'
     mov rdi, TOK_LBRACE
     lea rsi, [msg_err_expected_lbrace]
     call expect_tok
 
-    # Push loop labels for break and continue:
-    # break jumps to end_label, continue jumps to step_label
     mov rdi, [rbp - 64]       # break label = end_label
     mov rsi, [rbp - 56]       # continue label = step_label
     call loop_enter
 
-    # 4. Parse body statements:
 .L_for_body_loop:
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
@@ -1439,24 +1610,29 @@ parse_statement:
 
     call loop_exit
 
-    # 5. Emit step label: .L_loop_{step_label}:
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_for_step_lbl_arm64
     lea rdi, [str_label_loop]
     call emit_cstr
     mov rax, [rbp - 56]
     call emit_int
     lea rdi, [str_colon_nl]
     call emit_cstr
+    jmp .L_for_parse_step
+.L_for_step_lbl_arm64:
+    lea rdi, [str_label_loop]
+    mov rsi, [rbp - 56]
+    call a64_define_id_label
 
-    # 6. Parse and emit <step> if not empty:
+.L_for_parse_step:
     mov rax, [rbp - 72]
     mov rbx, [rbp - 80]
     cmp rax, rbx
     je .L_for_step_done
 
-    push QWORD PTR [cur_tok_idx] # save position after '}'
-    mov [cur_tok_idx], rax       # jump back to step_start_idx
+    push QWORD PTR [cur_tok_idx]
+    mov [cur_tok_idx], rax
 
-    # Check if step is assignment: ident '=' expr
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
     cmp rbx, TOK_IDENT
@@ -1466,20 +1642,21 @@ parse_statement:
     cmp rax, TOK_ASSIGN
     jne .L_for_step_as_expr
 
-    # Assignment step: ident = expr
     call get_cur_tok_ptr
     mov r8, [rax + 8]
     mov r9, [rax + 16]
     push r8
     push r9
-    call advance_token      # skip id
-    call advance_token      # skip '='
-    call parse_expr         # result in rax
-    pop rsi                 # id_len
-    pop rdi                 # id_ptr
+    call advance_token
+    call advance_token
+    call parse_expr
+    pop rsi
+    pop rdi
     call symtab_find
     cmp rax, -1
     je .L_stmt_err_undef_var
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_for_step_asgn_arm64
     push rax
     lea rdi, [str_mov_qword_rbp]
     call emit_cstr
@@ -1488,30 +1665,43 @@ parse_statement:
     lea rdi, [str_close_bracket_rax]
     call emit_cstr
     jmp .L_for_step_restored
+.L_for_step_asgn_arm64:
+    xor edi, edi
+    mov rsi, rax
+    call a64_emit_store_local
+    jmp .L_for_step_restored
 
 .L_for_step_as_expr:
     call parse_expr
 
 .L_for_step_restored:
-    pop QWORD PTR [cur_tok_idx] # restore position back to after '}'
+    pop QWORD PTR [cur_tok_idx]
 
 .L_for_step_done:
-    # 7. Jump back to start:
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_for_tail_arm64
     lea rdi, [str_jmp_loop_start]
     call emit_cstr
     mov rax, [rbp - 48]
     call emit_int
     call emit_nl
 
-    # 8. Emit end label: .L_loop_end_{end_label}:
     lea rdi, [str_label_loop_end]
     call emit_cstr
     mov rax, [rbp - 64]
     call emit_int
     lea rdi, [str_colon_nl]
     call emit_cstr
+    jmp .L_for_cleanup
+.L_for_tail_arm64:
+    lea rdi, [str_label_loop]
+    mov rsi, [rbp - 48]
+    call a64_emit_b_id_label
+    lea rdi, [str_label_loop_end]
+    mov rsi, [rbp - 64]
+    call a64_define_id_label
 
-    # 9. Clean up scope and local frame:
+.L_for_cleanup:
     call scope_exit
     add rsp, 40
     jmp .L_stmt_done
@@ -1524,7 +1714,6 @@ parse_statement:
 
 # --- IDENTIFIER (Assignment or Call) ---
 .L_stmt_ident:
-    # Lookahead to see if next token is '='
     mov rdi, 1
     call peek_tok_type
     cmp rax, TOK_ASSIGN
@@ -1536,38 +1725,46 @@ parse_statement:
     jmp .L_stmt_expr_stmt
 
 .L_stmt_assign_array:
-    # Array element assignment: <id>[<index>] = <expr>;
     call get_cur_tok_ptr
-    mov r12, [rax + 8]      # id_ptr
-    mov r13, [rax + 16]     # id_len
+    mov r12, [rax + 8]
+    mov r13, [rax + 16]
 
     mov rdi, r12
     mov rsi, r13
     call symtab_find
     cmp rax, -1
     je .L_stmt_err_undef_var
-    push rax                # save array variable offset on stack
+    push rax
 
-    call advance_token      # skip id
-    call advance_token      # skip '['
+    call advance_token
+    call advance_token
 
-    call parse_expr         # evaluate index into rax
+    call parse_expr
 
     mov rdi, TOK_RBRACKET
     lea rsi, [msg_err_expected_rbracket]
     call expect_tok
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_asgn_arr_push_arm64
     lea rdi, [str_push_rax]
     call emit_cstr
+    jmp .L_asgn_arr_rhs
+.L_asgn_arr_push_arm64:
+    xor edi, edi
+    call a64_emit_push_reg
 
+.L_asgn_arr_rhs:
     mov rdi, TOK_ASSIGN
     lea rsi, [msg_err_expected_assign]
     call expect_tok
 
-    call parse_expr         # evaluate RHS into rax
+    call parse_expr
 
-    pop r14                 # restore array variable offset
+    pop r14
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_asgn_arr_store_arm64
     push rax
     lea rdi, [str_mov_rbx_rbp]
     call emit_cstr
@@ -1579,8 +1776,15 @@ parse_statement:
 
     lea rdi, [str_store_array_elem]
     call emit_cstr
+    jmp .L_asgn_arr_semi
 
-    # optional semicolon
+.L_asgn_arr_store_arm64:
+    mov edi, 1
+    mov rsi, r14
+    call a64_emit_load_local
+    call a64_emit_store_array_elem
+
+.L_asgn_arr_semi:
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
     cmp rbx, TOK_SEMICOLON
@@ -1589,51 +1793,47 @@ parse_statement:
     jmp .L_stmt_done
 
 .L_stmt_assign_field:
-    # Field assignment: <id>.<field> = <expr>;
     call get_cur_tok_ptr
-    mov r12, [rax + 8]      # id_ptr
-    mov r13, [rax + 16]     # id_len
+    mov r12, [rax + 8]
+    mov r13, [rax + 16]
 
     mov rdi, r12
     mov rsi, r13
     call symtab_lookup
     cmp rax, 0
     je .L_stmt_err_undef_var
-    push QWORD PTR [rax + 72]   # save variable stack offset
-    push QWORD PTR [rax + 88]   # save struct_entry_ptr
+    push QWORD PTR [rax + 72]
+    push QWORD PTR [rax + 88]
 
-    call advance_token      # skip variable ident
-    call advance_token      # skip '.'
+    call advance_token
+    call advance_token
 
-    # Get field ident name before advancing
     call get_cur_tok_ptr
-    push QWORD PTR [rax + 8]    # field name ptr
-    push QWORD PTR [rax + 16]   # field name len
+    push QWORD PTR [rax + 8]
+    push QWORD PTR [rax + 16]
     mov rdi, TOK_IDENT
     lea rsi, [msg_err_expected_field_name]
     call expect_tok
 
-    pop rdx                     # field name len
-    pop rsi                     # field name ptr
-    mov rdi, [rsp]              # peek struct_entry_ptr
+    pop rdx
+    pop rsi
+    mov rdi, [rsp]
     call struct_get_field_offset
     cmp rax, -1
     je .L_stmt_err_undef_field
-    mov r15, rax            # field offset
-    add rsp, 8              # pop struct_entry_ptr
+    mov r15, rax
+    add rsp, 8
 
-    # Expect '='
     mov rdi, TOK_ASSIGN
     lea rsi, [msg_err_expected_assign]
     call expect_tok
 
-    call parse_expr         # evaluate RHS into rax
+    call parse_expr
 
-    pop r14                 # restore variable stack offset
+    pop r14
 
-    # Emit:
-    # mov rbx, QWORD PTR [rbp - {var_offset}]
-    # mov QWORD PTR [rbx + {field_offset}], rax
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_asgn_field_arm64
     push rax
     lea rdi, [str_mov_rbx_rbp]
     call emit_cstr
@@ -1649,8 +1849,18 @@ parse_statement:
     lea rdi, [str_close_bracket_comma_rax]
     call emit_cstr
     pop rax
+    jmp .L_asgn_field_semi
 
-    # optional semicolon
+.L_asgn_field_arm64:
+    mov edi, 1
+    mov rsi, r14
+    call a64_emit_load_local
+    xor edi, edi
+    mov esi, 1
+    mov rdx, r15
+    call a64_emit_str_uimm
+
+.L_asgn_field_semi:
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
     cmp rbx, TOK_SEMICOLON
@@ -1659,52 +1869,63 @@ parse_statement:
     jmp .L_stmt_done
 
 .L_stmt_assign_var:
-    # Assignment: <id> = <expr>
     call get_cur_tok_ptr
-    mov r12, [rax + 8]      # id_ptr
-    mov r13, [rax + 16]     # id_len
-    call advance_token      # skip id
-    call advance_token      # skip '='
+    mov r12, [rax + 8]
+    mov r13, [rax + 16]
+    call advance_token
+    call advance_token
 
-    # find symbol entry to check type
     mov rdi, r12
     mov rsi, r13
     call symtab_lookup
     cmp rax, 0
     je .L_stmt_err_undef_var
-    push QWORD PTR [rax + 72]   # save stack offset
-    push QWORD PTR [rax + 80]   # save var declared type_id
+    push QWORD PTR [rax + 72]
+    push QWORD PTR [rax + 80]
 
-    # parse expression into rax
     call parse_expr
 
-    pop r14                 # var declared type_id
-    pop r15                 # var stack offset
+    pop r14
+    pop r15
 
-    # Type check and auto-convert if necessary
     cmp r14, TYPE_UNKNOWN
     je .L_assign_emit
     cmp r14, TYPE_FLOAT
     jne .L_assign_chk_int
 
-    # Variable is float: if RHS is int, convert to float
     cmp QWORD PTR [cur_expr_type], TYPE_INT
     jne .L_assign_emit
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_assign_i2f_arm64
     lea rdi, [str_int_to_float_rax]
     call emit_cstr
+    jmp .L_assign_emit
+.L_assign_i2f_arm64:
+    mov edi, 0x9E620000     # scvtf d0, x0
+    call arm64_emit_u32
+    mov edi, 0x9E660000     # fmov x0, d0
+    call arm64_emit_u32
     jmp .L_assign_emit
 
 .L_assign_chk_int:
     cmp r14, TYPE_INT
     jne .L_assign_emit
-    # Variable is int: if RHS is float, convert to int
     cmp QWORD PTR [cur_expr_type], TYPE_FLOAT
     jne .L_assign_emit
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_assign_f2i_arm64
     lea rdi, [str_float_to_int_rax]
     call emit_cstr
+    jmp .L_assign_emit
+.L_assign_f2i_arm64:
+    mov edi, 0x9E670000     # fmov d0, x0
+    call arm64_emit_u32
+    mov edi, 0x9E780000     # fcvtzs x0, d0
+    call arm64_emit_u32
 
 .L_assign_emit:
-    # emit "    mov QWORD PTR [rbp - {offset}], rax\n"
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_assign_store_arm64
     push r15
     lea rdi, [str_mov_qword_rbp]
     call emit_cstr
@@ -1712,8 +1933,13 @@ parse_statement:
     call emit_int
     lea rdi, [str_close_bracket_rax]
     call emit_cstr
+    jmp .L_assign_semi
+.L_assign_store_arm64:
+    xor edi, edi
+    mov rsi, r15
+    call a64_emit_store_local
 
-    # optional semicolon
+.L_assign_semi:
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
     cmp rbx, TOK_SEMICOLON
@@ -1786,14 +2012,26 @@ parse_logical_or:
     mov [label_ctr], rax
     mov r12, rax
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_or_arm64_cond
     lea rdi, [str_cmp_rax_zero_jne]
     call emit_cstr
     mov rax, r12
     call emit_int
     call emit_nl
+    jmp .L_or_cond_done
 
+.L_or_arm64_cond:
+    lea rdi, [str_label_or_true]
+    mov rsi, r12
+    call a64_emit_cbnz_x0_id_label
+
+.L_or_cond_done:
     call parse_logical_and
+    mov QWORD PTR [cur_expr_type], TYPE_BOOL
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_or_rhs_arm64
     lea rdi, [str_or_eval_part]
     call emit_cstr
     mov rax, r12
@@ -1816,6 +2054,26 @@ parse_logical_or:
     call emit_int
     lea rdi, [str_colon_nl]
     call emit_cstr
+    jmp .L_or_loop
+
+.L_or_rhs_arm64:
+    mov edi, 0xF100001F     # cmp x0, #0
+    call arm64_emit_u32
+    mov edi, 0x9A9F07E0     # cset x0, ne
+    call arm64_emit_u32
+    lea rdi, [str_label_or_end]
+    mov rsi, r12
+    call a64_emit_b_id_label
+
+    lea rdi, [str_label_or_true]
+    mov rsi, r12
+    call a64_define_id_label
+    mov edi, 0xD2800020     # mov x0, #1
+    call arm64_emit_u32
+
+    lea rdi, [str_label_or_end]
+    mov rsi, r12
+    call a64_define_id_label
     jmp .L_or_loop
 
 .L_or_done:
@@ -1846,14 +2104,25 @@ parse_logical_and:
     mov [label_ctr], rax
     mov r12, rax
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_and_lhs_arm64
     lea rdi, [str_cmp_rax_zero_je_and]
     call emit_cstr
     mov rax, r12
     call emit_int
     call emit_nl
+    jmp .L_and_parse_rhs
+.L_and_lhs_arm64:
+    lea rdi, [str_label_and_false]
+    mov rsi, r12
+    call a64_emit_cbz_x0_id_label
 
+.L_and_parse_rhs:
     call parse_equality
+    mov QWORD PTR [cur_expr_type], TYPE_BOOL
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_and_rhs_arm64
     lea rdi, [str_and_eval_part]
     call emit_cstr
     mov rax, r12
@@ -1876,6 +2145,26 @@ parse_logical_and:
     call emit_int
     lea rdi, [str_colon_nl]
     call emit_cstr
+    jmp .L_and_loop
+
+.L_and_rhs_arm64:
+    mov edi, 0xF100001F     # cmp x0, #0
+    call arm64_emit_u32
+    mov edi, 0x9A9F07E0     # cset x0, ne
+    call arm64_emit_u32
+    lea rdi, [str_label_and_end]
+    mov rsi, r12
+    call a64_emit_b_id_label
+
+    lea rdi, [str_label_and_false]
+    mov rsi, r12
+    call a64_define_id_label
+    xor edi, edi
+    call arm64_emit_mov_xzr
+
+    lea rdi, [str_label_and_end]
+    mov rsi, r12
+    call a64_define_id_label
     jmp .L_and_loop
 
 .L_and_done:
@@ -1908,18 +2197,27 @@ parse_equality:
 .L_eq_match:
     call advance_token
     mov r13, [cur_expr_type]   # save LHS type
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_eq_push_arm64
     lea rdi, [str_push_rax]
     call emit_cstr
+    jmp .L_eq_rhs
+.L_eq_push_arm64:
+    xor edi, edi
+    call a64_emit_push_reg
 
+.L_eq_rhs:
     call parse_relational
 
     mov r14, [cur_expr_type]   # RHS type
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_eq_arm64
+
     cmp r13, TYPE_FLOAT
     je .L_eq_is_float
     cmp r14, TYPE_FLOAT
     je .L_eq_is_float
 
-    # Integer compare
     lea rdi, [str_pop_cmp]
     call emit_cstr
     mov QWORD PTR [cur_expr_type], TYPE_BOOL
@@ -1931,6 +2229,32 @@ parse_equality:
 .L_eq_neq:
     lea rdi, [str_setne]
     call emit_cstr
+    jmp .L_eq_loop
+
+.L_eq_arm64:
+    call a64_emit_pop_rhs_lhs
+    mov QWORD PTR [cur_expr_type], TYPE_BOOL
+    cmp r13, TYPE_FLOAT
+    je .L_eq_arm64_flt
+    cmp r14, TYPE_FLOAT
+    je .L_eq_arm64_flt
+    mov edi, A64_COND_NE    # inv(EQ) = NE
+    cmp r12, TOK_EQ
+    je .L_eq_arm64_int_do
+    mov edi, A64_COND_EQ    # inv(NE) = EQ
+.L_eq_arm64_int_do:
+    call a64_emit_cmp_cset
+    jmp .L_eq_loop
+
+.L_eq_arm64_flt:
+    mov rdi, r13
+    mov rsi, r14
+    mov edx, A64_COND_NE
+    cmp r12, TOK_EQ
+    je .L_eq_arm64_flt_do
+    mov edx, A64_COND_EQ
+.L_eq_arm64_flt_do:
+    call a64_emit_fcmp_cset
     jmp .L_eq_loop
 
 .L_eq_is_float:
@@ -2000,18 +2324,27 @@ parse_relational:
 .L_rel_match:
     call advance_token
     mov r13, [cur_expr_type]   # save LHS type
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_rel_push_arm64
     lea rdi, [str_push_rax]
     call emit_cstr
+    jmp .L_rel_rhs
+.L_rel_push_arm64:
+    xor edi, edi
+    call a64_emit_push_reg
 
+.L_rel_rhs:
     call parse_additive
 
     mov r14, [cur_expr_type]   # RHS type
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_rel_arm64
+
     cmp r13, TYPE_FLOAT
     je .L_rel_is_float
     cmp r14, TYPE_FLOAT
     je .L_rel_is_float
 
-    # Integer compare
     lea rdi, [str_pop_cmp]
     call emit_cstr
     mov QWORD PTR [cur_expr_type], TYPE_BOOL
@@ -2021,7 +2354,6 @@ parse_relational:
     je .L_rel_le
     cmp r12, TOK_GT
     je .L_rel_gt
-    # TOK_GTE
     lea rdi, [str_setge]
     call emit_cstr
     jmp .L_rel_loop
@@ -2037,6 +2369,57 @@ parse_relational:
 .L_rel_gt:
     lea rdi, [str_setg]
     call emit_cstr
+    jmp .L_rel_loop
+
+.L_rel_arm64:
+    call a64_emit_pop_rhs_lhs
+    mov QWORD PTR [cur_expr_type], TYPE_BOOL
+    cmp r13, TYPE_FLOAT
+    je .L_rel_arm64_flt
+    cmp r14, TYPE_FLOAT
+    je .L_rel_arm64_flt
+
+    cmp r12, TOK_LT
+    je .L_rel_a64_lt
+    cmp r12, TOK_LTE
+    je .L_rel_a64_le
+    cmp r12, TOK_GT
+    je .L_rel_a64_gt
+    mov edi, A64_COND_LT    # inv(GE) = LT
+    jmp .L_rel_a64_int_do
+.L_rel_a64_lt:
+    mov edi, A64_COND_GE    # inv(LT) = GE
+    jmp .L_rel_a64_int_do
+.L_rel_a64_le:
+    mov edi, A64_COND_GT    # inv(LE) = GT
+    jmp .L_rel_a64_int_do
+.L_rel_a64_gt:
+    mov edi, A64_COND_LE    # inv(GT) = LE
+.L_rel_a64_int_do:
+    call a64_emit_cmp_cset
+    jmp .L_rel_loop
+
+.L_rel_arm64_flt:
+    mov rdi, r13
+    mov rsi, r14
+    cmp r12, TOK_LT
+    je .L_rel_a64_flt_lt
+    cmp r12, TOK_LTE
+    je .L_rel_a64_flt_le
+    cmp r12, TOK_GT
+    je .L_rel_a64_flt_gt
+    mov edx, A64_COND_LT    # inv(GE) = LT
+    jmp .L_rel_a64_flt_do
+.L_rel_a64_flt_lt:
+    mov edx, A64_COND_PL    # inv(MI) = PL
+    jmp .L_rel_a64_flt_do
+.L_rel_a64_flt_le:
+    mov edx, A64_COND_HI    # inv(LS) = HI
+    jmp .L_rel_a64_flt_do
+.L_rel_a64_flt_gt:
+    mov edx, A64_COND_LE    # inv(GT) = LE
+.L_rel_a64_flt_do:
+    call a64_emit_fcmp_cset
     jmp .L_rel_loop
 
 .L_rel_is_float:
@@ -2066,7 +2449,6 @@ parse_relational:
     je .L_rel_fle
     cmp r12, TOK_GT
     je .L_rel_fgt
-    # TOK_GTE
     lea rdi, [str_fsetae]
     call emit_cstr
     jmp .L_rel_loop
@@ -2116,22 +2498,58 @@ parse_additive:
 
 .L_add_match:
     call advance_token
-    mov r13, [cur_expr_type]   # save LHS type
+    mov r13, [cur_expr_type]
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_add_push_arm64
     lea rdi, [str_push_rax]
     call emit_cstr
+    jmp .L_add_rhs
+.L_add_push_arm64:
+    xor edi, edi
+    call a64_emit_push_reg
 
+.L_add_rhs:
     call parse_multiplicative
 
+    mov r14, [cur_expr_type]
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_add_pop_arm64
     lea rdi, [str_pop_rbx]
     call emit_cstr
+    jmp .L_add_dispatch
 
-    mov r14, [cur_expr_type]   # RHS type
+.L_add_pop_arm64:
+    call a64_emit_pop_rhs_lhs
+    cmp r13, TYPE_FLOAT
+    je .L_add_flt_arm64
+    cmp r14, TYPE_FLOAT
+    je .L_add_flt_arm64
+    mov QWORD PTR [cur_expr_type], TYPE_INT
+    cmp r12, TOK_PLUS
+    jne .L_sub_arm64
+    call a64_emit_add_ovf
+    jmp .L_add_loop
+.L_sub_arm64:
+    call a64_emit_sub_ovf
+    jmp .L_add_loop
+.L_add_flt_arm64:
+    mov QWORD PTR [cur_expr_type], TYPE_FLOAT
+    mov rdi, r13
+    mov rsi, r14
+    mov edx, 0x1E612800     # fadd d0, d0, d1
+    cmp r12, TOK_PLUS
+    je .L_add_flt_a64_do
+    mov edx, 0x1E613800     # fsub d0, d0, d1
+.L_add_flt_a64_do:
+    call a64_emit_fop
+    jmp .L_add_loop
+
+.L_add_dispatch:
     cmp r13, TYPE_FLOAT
     je .L_add_is_float
     cmp r14, TYPE_FLOAT
     je .L_add_is_float
 
-    # Both int
     mov QWORD PTR [cur_expr_type], TYPE_INT
     cmp r12, TOK_PLUS
     jne .L_add_sub
@@ -2148,7 +2566,6 @@ parse_additive:
     cmp r12, TOK_PLUS
     jne .L_add_float_sub
 
-    # Float Addition
     cmp r13, TYPE_FLOAT
     jne .L_add_fadd_lhs_int
     cmp r14, TYPE_FLOAT
@@ -2166,7 +2583,6 @@ parse_additive:
     jmp .L_add_loop
 
 .L_add_float_sub:
-    # Float Subtraction
     cmp r13, TYPE_FLOAT
     jne .L_add_fsub_lhs_int
     cmp r14, TYPE_FLOAT
@@ -2218,28 +2634,71 @@ parse_multiplicative:
 
 .L_mul_match:
     call advance_token
-    mov r13, [cur_expr_type]   # save LHS type
+    mov r13, [cur_expr_type]
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_mul_push_arm64
     lea rdi, [str_push_rax]
     call emit_cstr
+    jmp .L_mul_rhs
+.L_mul_push_arm64:
+    xor edi, edi
+    call a64_emit_push_reg
 
+.L_mul_rhs:
     call parse_primary
 
+    mov r14, [cur_expr_type]
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_mul_pop_arm64
     lea rdi, [str_pop_rbx]
     call emit_cstr
+    jmp .L_mul_dispatch
 
-    mov r14, [cur_expr_type]   # RHS type
+.L_mul_pop_arm64:
+    call a64_emit_pop_rhs_lhs
+    cmp r13, TYPE_FLOAT
+    je .L_mul_flt_arm64
+    cmp r14, TYPE_FLOAT
+    je .L_mul_flt_arm64
+    mov QWORD PTR [cur_expr_type], TYPE_INT
+    cmp r12, TOK_STAR
+    je .L_imul_arm64
+    cmp r12, TOK_SLASH
+    je .L_div_arm64
+    call a64_emit_smod_chk
+    jmp .L_mul_loop
+.L_imul_arm64:
+    call a64_emit_mul_ovf
+    jmp .L_mul_loop
+.L_div_arm64:
+    call a64_emit_sdiv_chk
+    jmp .L_mul_loop
+
+.L_mul_flt_arm64:
+    mov QWORD PTR [cur_expr_type], TYPE_FLOAT
+    cmp r12, TOK_PERCENT
+    je .L_mul_flt_mod_err
+    mov rdi, r13
+    mov rsi, r14
+    mov edx, 0x1E610800     # fmul d0, d0, d1
+    cmp r12, TOK_STAR
+    je .L_mul_flt_a64_do
+    mov edx, 0x1E611800     # fdiv d0, d0, d1
+.L_mul_flt_a64_do:
+    call a64_emit_fop
+    jmp .L_mul_loop
+
+.L_mul_dispatch:
     cmp r13, TYPE_FLOAT
     je .L_mul_is_float
     cmp r14, TYPE_FLOAT
     je .L_mul_is_float
 
-    # Both int
     mov QWORD PTR [cur_expr_type], TYPE_INT
     cmp r12, TOK_STAR
     je .L_mul_imul
     cmp r12, TOK_SLASH
     je .L_mul_div
-    # TOK_PERCENT
     lea rdi, [str_mod_rax_rbx]
     call emit_cstr
     jmp .L_mul_loop
@@ -2260,7 +2719,7 @@ parse_multiplicative:
     je .L_mul_float_mul
     cmp r12, TOK_SLASH
     je .L_mul_float_div
-    # Float modulo is not supported
+.L_mul_flt_mod_err:
     lea rdi, [msg_err_float_modulo]
     mov rsi, [cur_line]
     call compiler_panic
@@ -2328,12 +2787,23 @@ parse_primary:
 
     mov QWORD PTR [cur_expr_type], TYPE_INT
     mov rax, [rax + 8]      # value
+
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_int_arm64
+
     push rax
     lea rdi, [str_mov_rax_imm]
     call emit_cstr
     pop rax
     call emit_int
     call emit_nl
+    call advance_token
+    jmp .L_prim_done
+
+.L_prim_int_arm64:
+    xor edi, edi            # X0
+    mov rsi, rax            # full 64-bit value
+    call a64_emit_mov_imm64
     call advance_token
     jmp .L_prim_done
 
@@ -2347,8 +2817,9 @@ parse_primary:
     mov rdi, [rax + 8]      # str_ptr
     mov rsi, [rax + 16]     # str_len
     call rodata_add_float   # returns label_id in rax
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_flt_arm64
     push rax
-
     lea rdi, [str_mov_rax_lc_qword]
     call emit_cstr
     pop rax
@@ -2357,13 +2828,21 @@ parse_primary:
     call emit_cstr
     call advance_token
     jmp .L_prim_done
+.L_prim_flt_arm64:
+    xor edi, edi
+    lea rsi, [str_lc_dot_prefix]
+    mov rdx, rax
+    call a64_emit_adrp_add_id_label
+    mov edi, 0xF9400000     # ldr x0, [x0]
+    call arm64_emit_u32
+    call advance_token
+    jmp .L_prim_done
 
 .L_prim_not_float:
     # 2. Unary minus
     cmp rbx, TOK_MINUS
     jne .L_prim_not_neg
 
-    # Lookahead: is next token TOK_FLOAT?
     mov rdi, 1
     call peek_tok_type
     cmp rax, TOK_FLOAT
@@ -2375,8 +2854,9 @@ parse_primary:
     mov rdi, [rax + 8]      # str_ptr
     mov rsi, [rax + 16]     # str_len
     call rodata_add_neg_float
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_flt_arm64
     push rax
-
     lea rdi, [str_mov_rax_lc_qword]
     call emit_cstr
     pop rax
@@ -2390,8 +2870,23 @@ parse_primary:
     mov QWORD PTR [cur_expr_type], TYPE_INT
     call advance_token
     call parse_primary
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_neg_arm64
     lea rdi, [str_neg_rax]
     call emit_cstr
+    jmp .L_prim_done
+.L_prim_neg_arm64:
+    cmp QWORD PTR [cur_expr_type], TYPE_FLOAT
+    je .L_prim_fneg_arm64
+    call a64_emit_neg_ovf
+    jmp .L_prim_done
+.L_prim_fneg_arm64:
+    mov edi, 0x9E670000     # fmov d0, x0
+    call arm64_emit_u32
+    mov edi, 0x1E614000     # fneg d0, d0
+    call arm64_emit_u32
+    mov edi, 0x9E660000     # fmov x0, d0
+    call arm64_emit_u32
     jmp .L_prim_done
 
 .L_prim_not_neg:
@@ -2412,8 +2907,14 @@ parse_primary:
     jne .L_prim_not_true
     mov QWORD PTR [cur_expr_type], TYPE_BOOL
     call advance_token
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_true_arm64
     lea rdi, [str_mov_rax_one]
     call emit_cstr
+    jmp .L_prim_done
+.L_prim_true_arm64:
+    mov edi, 0xD2800020     # mov x0, #1
+    call arm64_emit_u32
     jmp .L_prim_done
 
 .L_prim_not_true:
@@ -2421,8 +2922,14 @@ parse_primary:
     jne .L_prim_not_false
     mov QWORD PTR [cur_expr_type], TYPE_BOOL
     call advance_token
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_false_arm64
     lea rdi, [str_xor_rax_rax]
     call emit_cstr
+    jmp .L_prim_done
+.L_prim_false_arm64:
+    xor edi, edi
+    call arm64_emit_mov_xzr
     jmp .L_prim_done
 
 .L_prim_not_false:
@@ -2431,8 +2938,17 @@ parse_primary:
     jne .L_prim_not_not
     call advance_token
     call parse_primary
+    mov QWORD PTR [cur_expr_type], TYPE_BOOL
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_not_arm64
     lea rdi, [str_logical_not]
     call emit_cstr
+    jmp .L_prim_done
+.L_prim_not_arm64:
+    mov edi, 0xF100001F     # cmp x0, #0
+    call arm64_emit_u32
+    mov edi, 0x9A9F17E0     # cset x0, eq
+    call arm64_emit_u32
     jmp .L_prim_done
 
 .L_prim_not_not:
@@ -2450,8 +2966,15 @@ parse_primary:
 
 .L_prim_arr_loop:
     call parse_expr
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_arr_push_a64
     lea rdi, [str_push_rax]
     call emit_cstr
+    jmp .L_prim_arr_pushed
+.L_prim_arr_push_a64:
+    xor edi, edi
+    call a64_emit_push_reg
+.L_prim_arr_pushed:
     inc r14
 
     call get_cur_tok_ptr
@@ -2466,18 +2989,20 @@ parse_primary:
     lea rsi, [msg_err_expected_rbracket]
     call expect_tok
 
-    # Allocate memory for array: r14 * 8 bytes
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_arr_end_arm64
+
+    # Allocate memory for array: r14 * 8 bytes (x86-64)
     lea rdi, [str_mov_rdi_imm]
     call emit_cstr
     mov rax, r14
-    shl rax, 3              # r14 * 8
+    shl rax, 3
     call emit_int
     call emit_nl
 
     lea rdi, [str_call_alloc_save_rbx]
     call emit_cstr
 
-    # Pop elements from stack into heap array
     mov r15, r14
 .L_prim_arr_pop:
     cmp r15, 0
@@ -2501,12 +3026,47 @@ parse_primary:
     call emit_cstr
     jmp .L_prim_done
 
+.L_prim_arr_end_arm64:
+    xor edi, edi            # X0 = r14 * 8
+    mov rsi, r14
+    shl rsi, 3
+    call a64_emit_mov_imm64
+    lea rdi, [str_rubix_alloc_name]
+    call a64_emit_bl_cstr
+    mov edi, 0xAA0003E1     # mov x1, x0 (array base)
+    call arm64_emit_u32
+    mov r15, r14
+.L_prim_arr_pop_a64:
+    cmp r15, 0
+    je .L_prim_arr_pop_a64_done
+    dec r15
+    mov edi, 2              # pop X2
+    call a64_emit_pop_reg
+    mov edi, 2
+    mov esi, 1              # base X1
+    mov rdx, r15
+    shl rdx, 3
+    call a64_emit_str_uimm
+    jmp .L_prim_arr_pop_a64
+.L_prim_arr_pop_a64_done:
+    mov edi, 0xAA0103E0     # mov x0, x1
+    call arm64_emit_u32
+    jmp .L_prim_done
+
 .L_prim_arr_empty:
     call advance_token      # skip ']'
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_arr_empty_a64
     lea rdi, [str_xor_rax_rax]
     call emit_cstr
     lea rdi, [str_call_alloc]
     call emit_cstr
+    jmp .L_prim_done
+.L_prim_arr_empty_a64:
+    xor edi, edi
+    call arm64_emit_mov_xzr
+    lea rdi, [str_rubix_alloc_name]
+    call a64_emit_bl_cstr
     jmp .L_prim_done
 
 .L_prim_not_lbracket:
@@ -2518,6 +3078,8 @@ parse_primary:
     mov rdi, [rax + 8]      # str_ptr
     mov rsi, [rax + 16]     # str_len
     call rodata_add_str     # rax = label_id
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_str_arm64
     push rax
     lea rdi, [str_lea_rax_lc]
     call emit_cstr
@@ -2527,32 +3089,31 @@ parse_primary:
     call emit_cstr
     call advance_token
     jmp .L_prim_done
+.L_prim_str_arm64:
+    xor edi, edi            # X0
+    lea rsi, [str_lc_dot_prefix]
+    mov rdx, rax
+    call a64_emit_adrp_add_id_label
+    call advance_token
+    jmp .L_prim_done
 
 .L_prim_not_str:
     # 8. Identifier (Variable, Array Indexing, Struct Literal, Struct Member, or Function Call)
     cmp rbx, TOK_IDENT
     jne .L_prim_err
 
-    # Lookahead: is next token '('?
     mov rdi, 1
     call peek_tok_type
     cmp rax, TOK_LPAREN
     je .L_prim_call
-
-    # Lookahead: is next token '['?
     cmp rax, TOK_LBRACKET
     je .L_prim_array_idx
-
-    # Lookahead: is next token '{'? (Struct literal)
     cmp rax, TOK_LBRACE
     je .L_prim_chk_struct_lit
-
-    # Lookahead: is next token '.'? (Field access)
     cmp rax, TOK_DOT
     je .L_prim_field_access
 
 .L_prim_var_lookup:
-    # It's a variable lookup
     call get_cur_tok_ptr
     mov rdi, [rax + 8]      # name_ptr
     mov rsi, [rax + 16]     # name_len
@@ -2560,12 +3121,14 @@ parse_primary:
     cmp rax, 0
     je .L_prim_err_undef
 
-    # Retrieve and set cur_expr_type
     mov rbx, [rax + 80]     # type_id
     mov [cur_expr_type], rbx
+    mov rcx, [rax + 88]
+    mov [cur_expr_struct_entry], rcx
     mov rax, [rax + 72]     # stack_offset
 
-    # emit "    mov rax, QWORD PTR [rbp - {offset}]\n"
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_var_load_arm64
     push rax
     lea rdi, [str_mov_rax_rbp]
     call emit_cstr
@@ -2573,6 +3136,13 @@ parse_primary:
     call emit_int
     lea rdi, [str_close_bracket_nl]
     call emit_cstr
+    call advance_token
+    jmp .L_prim_done
+
+.L_prim_var_load_arm64:
+    xor edi, edi            # X0
+    mov rsi, rax            # positive frame offset
+    call a64_emit_load_local
     call advance_token
     jmp .L_prim_done
 
@@ -2585,17 +3155,16 @@ parse_primary:
     je .L_prim_var_lookup   # not a struct, fall back to variable lookup
     mov r12, rax            # struct_entry_ptr
 
-    # Calculate size: field_count * 8
     mov r13, [r12 + 40]     # field_count
     mov rax, r13
-    shl rax, 3              # field_count * 8
+    shl rax, 3
     test rax, rax
     jnz .L_psl_have_sz
-    mov rax, 8              # minimum 8 bytes
+    mov rax, 8
 .L_psl_have_sz:
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_psl_alloc_arm64
     push rax
-
-    # emit "    mov rdi, {size}\n    call __rubix_alloc\n    push rax\n"
     lea rdi, [str_mov_rdi_imm]
     call emit_cstr
     pop rax
@@ -2603,7 +3172,17 @@ parse_primary:
     call emit_nl
     lea rdi, [str_call_alloc_push]
     call emit_cstr
+    jmp .L_psl_after_alloc
+.L_psl_alloc_arm64:
+    xor edi, edi
+    mov rsi, rax
+    call a64_emit_mov_imm64
+    lea rdi, [str_rubix_alloc_name]
+    call a64_emit_bl_cstr
+    xor edi, edi
+    call a64_emit_push_reg
 
+.L_psl_after_alloc:
     call advance_token      # skip struct name
     call advance_token      # skip '{'
 
@@ -2616,13 +3195,11 @@ parse_primary:
     cmp rax, TOK_EOF
     je .L_psl_err_eof
 
-    # Check if field name with colon: "field: expr"
     mov rdi, 1
     call peek_tok_type
     cmp rax, TOK_COLON
     jne .L_psl_positional
 
-    # Named field: look up offset in r12
     call get_cur_tok_ptr
     mov rdi, r12
     mov rsi, [rax + 8]
@@ -2635,16 +3212,17 @@ parse_primary:
 
 .L_psl_positional:
     mov r15, r14
-    shl r15, 3              # r14 * 8
+    shl r15, 3
 
 .L_psl_parse_field_val:
     push r14
     push r15
-    call parse_expr         # value in rax
+    call parse_expr         # value in rax / x0
     pop r15
     pop r14
 
-    # emit "    mov rbx, [rsp]\n    mov QWORD PTR [rbx + {offset}], rax\n"
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_psl_store_field_arm64
     push rax
     lea rdi, [str_mov_rbx_rsp]
     call emit_cstr
@@ -2655,9 +3233,18 @@ parse_primary:
     lea rdi, [str_close_bracket_comma_rax]
     call emit_cstr
     pop rax
+    jmp .L_psl_next_field
 
+.L_psl_store_field_arm64:
+    mov edi, 0xF94003E1     # ldr x1, [sp]
+    call arm64_emit_u32
+    xor edi, edi            # X0 = value
+    mov esi, 1              # X1 = struct base
+    mov rdx, r15
+    call a64_emit_str_uimm
+
+.L_psl_next_field:
     inc r14
-
     call get_cur_tok_ptr
     mov rax, [rax + 0]
     cmp rax, TOK_COMMA
@@ -2669,9 +3256,14 @@ parse_primary:
     call advance_token      # skip '}'
     mov QWORD PTR [cur_expr_type], TYPE_STRUCT
     mov [cur_expr_struct_entry], r12
-    # emit "    pop rax\n"
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_psl_pop_arm64
     lea rdi, [str_pop_rax]
     call emit_cstr
+    jmp .L_prim_done
+.L_psl_pop_arm64:
+    xor edi, edi
+    call a64_emit_pop_reg
     jmp .L_prim_done
 
 .L_psl_err_eof:
@@ -2681,7 +3273,7 @@ parse_primary:
     call compiler_panic
 
 .L_prim_field_access:
-    # Field read: <var>.<field>
+    # Field read: <var>.<field>...
     call get_cur_tok_ptr
     mov rdi, [rax + 8]      # var name ptr
     mov rsi, [rax + 16]     # var name len
@@ -2692,7 +3284,8 @@ parse_primary:
     mov r14, [rax + 88]     # struct_entry_ptr
     mov rax, [rax + 72]     # stack_offset
 
-    # emit "    mov rax, QWORD PTR [rbp - {offset}]\n"
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_fa_load_arm64
     push rax
     lea rdi, [str_mov_rax_rbp]
     call emit_cstr
@@ -2700,7 +3293,13 @@ parse_primary:
     call emit_int
     lea rdi, [str_close_bracket_nl]
     call emit_cstr
+    jmp .L_prim_fa_skip_var
+.L_prim_fa_load_arm64:
+    xor edi, edi
+    mov rsi, rax
+    call a64_emit_load_local
 
+.L_prim_fa_skip_var:
     call advance_token      # skip variable ident
 
 .L_prim_fa_loop:
@@ -2710,7 +3309,6 @@ parse_primary:
     jne .L_prim_done
     call advance_token      # skip '.'
 
-    # Get field ident name before advancing
     call get_cur_tok_ptr
     push QWORD PTR [rax + 8]    # field name ptr
     push QWORD PTR [rax + 16]   # field name len
@@ -2726,7 +3324,8 @@ parse_primary:
     je .L_stmt_err_undef_field
     mov r15, rax            # offset
 
-    # emit "    mov rax, QWORD PTR [rax + {offset}]\n"
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_fa_step_arm64
     push rax
     lea rdi, [str_mov_rax_rax_field]
     call emit_cstr
@@ -2735,7 +3334,13 @@ parse_primary:
     lea rdi, [str_close_bracket_nl]
     call emit_cstr
     pop rax
+    jmp .L_prim_fa_loop
 
+.L_prim_fa_step_arm64:
+    xor edi, edi            # X0 = [X0 + r15]
+    xor esi, esi
+    mov rdx, r15
+    call a64_emit_ldr_uimm
     jmp .L_prim_fa_loop
 
 .L_prim_array_idx:
@@ -2751,7 +3356,7 @@ parse_primary:
     call advance_token      # skip ident
     call advance_token      # skip '['
 
-    call parse_expr         # evaluate index into rax
+    call parse_expr         # evaluate index into rax / x0
 
     mov rdi, TOK_RBRACKET
     lea rsi, [msg_err_expected_rbracket]
@@ -2759,8 +3364,8 @@ parse_primary:
 
     pop r14                 # restore array variable offset
 
-    # emit "    mov rbx, QWORD PTR [rbp - {r14}]\n"
-    # emit "    mov rax, QWORD PTR [rbx + rax * 8]\n"
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_arr_idx_arm64
     push rax
     lea rdi, [str_mov_rbx_rbp]
     call emit_cstr
@@ -2774,6 +3379,13 @@ parse_primary:
     call emit_cstr
     jmp .L_prim_done
 
+.L_prim_arr_idx_arm64:
+    mov edi, 1              # X1 = array base
+    mov rsi, r14
+    call a64_emit_load_local
+    call a64_emit_load_array_elem
+    jmp .L_prim_done
+
 .L_prim_call:
     # Function call
     call get_cur_tok_ptr
@@ -2782,7 +3394,6 @@ parse_primary:
     call advance_token      # skip fn_name
     call advance_token      # skip '('
 
-    # Check if a user-defined function exists with this name (user fns override built-in print)
     mov rdi, r12
     mov rsi, r13
     call is_user_fn
@@ -2800,7 +3411,6 @@ parse_primary:
     cmp rax, 0
     jne .L_prim_check_print_str
 
-    # Built-in print(expr)
     call parse_expr
     mov rdi, TOK_RPAREN
     lea rsi, [msg_err_expected_rparen]
@@ -2808,13 +3418,29 @@ parse_primary:
 
     cmp QWORD PTR [cur_expr_type], TYPE_FLOAT
     jne .L_prim_print_int
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_print_float_arm64
     lea rdi, [str_call_print_float]
     call emit_cstr
     jmp .L_prim_done
+.L_prim_print_float_arm64:
+    lea rdi, [str_rubix_print_float_name]
+    call a64_emit_bl_cstr
+    xor edi, edi
+    call arm64_emit_mov_xzr
+    jmp .L_prim_done
 
 .L_prim_print_int:
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_print_int_arm64
     lea rdi, [str_call_print_int]
     call emit_cstr
+    jmp .L_prim_done
+.L_prim_print_int_arm64:
+    lea rdi, [str_rubix_print_int_name]
+    call a64_emit_bl_cstr
+    xor edi, edi
+    call arm64_emit_mov_xzr
     jmp .L_prim_done
 
 .L_prim_check_print_str:
@@ -2829,7 +3455,6 @@ parse_primary:
     cmp rax, 0
     jne .L_prim_check_print_char
 
-    # Built-in print_str("...") or print_str(expr)
     call get_cur_tok_ptr
     mov rbx, [rax + 0]
     cmp rbx, TOK_STR
@@ -2849,18 +3474,21 @@ parse_primary:
     pop rdx                 # actual_len
     pop rax                 # label_id
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_print_str_lit_arm64
+
     push rdx
-    push rax                # save label_id
+    push rax
     lea rdi, [str_lea_rdi_lc]
     call emit_cstr
-    pop rax                 # restore label_id
+    pop rax
     call emit_int
     lea rdi, [str_close_bracket_nl]
     call emit_cstr
 
     lea rdi, [str_mov_rsi_imm]
     call emit_cstr
-    pop rax                 # actual_len
+    pop rax
     call emit_int
     call emit_nl
 
@@ -2868,13 +3496,36 @@ parse_primary:
     call emit_cstr
     jmp .L_prim_done
 
+.L_prim_print_str_lit_arm64:
+    push rdx                # save actual_len
+    xor edi, edi            # X0 = address of .LC{label_id}
+    lea rsi, [str_lc_dot_prefix]
+    mov rdx, rax
+    call a64_emit_adrp_add_id_label
+    pop rsi                 # actual_len
+    mov edi, 1              # X1 = len
+    call a64_emit_mov_imm64
+    lea rdi, [str_rubix_print_str_name]
+    call a64_emit_bl_cstr
+    xor edi, edi
+    call arm64_emit_mov_xzr
+    jmp .L_prim_done
+
 .L_prim_print_str_expr:
     call parse_expr
     mov rdi, TOK_RPAREN
     lea rsi, [msg_err_expected_rparen]
     call expect_tok
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_puts_arm64
     lea rdi, [str_call_puts]
     call emit_cstr
+    jmp .L_prim_done
+.L_prim_puts_arm64:
+    lea rdi, [str_puts_name]
+    call a64_emit_bl_cstr
+    xor edi, edi
+    call arm64_emit_mov_xzr
     jmp .L_prim_done
 
 .L_prim_check_print_char:
@@ -2894,8 +3545,16 @@ parse_primary:
     lea rsi, [msg_err_expected_rparen]
     call expect_tok
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_print_char_arm64
     lea rdi, [str_call_print_char]
     call emit_cstr
+    jmp .L_prim_done
+.L_prim_print_char_arm64:
+    lea rdi, [str_rubix_print_char_name]
+    call a64_emit_bl_cstr
+    xor edi, edi
+    call arm64_emit_mov_xzr
     jmp .L_prim_done
 
 .L_prim_check_print_float:
@@ -2915,6 +3574,8 @@ parse_primary:
     lea rsi, [msg_err_expected_rparen]
     call expect_tok
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_print_float_arm64
     lea rdi, [str_call_print_float]
     call emit_cstr
     jmp .L_prim_done
@@ -2936,8 +3597,14 @@ parse_primary:
     lea rsi, [msg_err_expected_rparen]
     call expect_tok
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_alloc_arm64
     lea rdi, [str_call_alloc]
     call emit_cstr
+    jmp .L_prim_done
+.L_prim_alloc_arm64:
+    lea rdi, [str_rubix_alloc_name]
+    call a64_emit_bl_cstr
     jmp .L_prim_done
 
 .L_prim_check_free:
@@ -2953,8 +3620,16 @@ parse_primary:
     jne .L_prim_user_call
 
     call parse_expr         # ptr
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_free_push_a64
     lea rdi, [str_push_rax]
     call emit_cstr
+    jmp .L_prim_free_arg2
+.L_prim_free_push_a64:
+    xor edi, edi
+    call a64_emit_push_reg
+
+.L_prim_free_arg2:
     mov rdi, TOK_COMMA
     lea rsi, [msg_err_expected_comma]
     call expect_tok
@@ -2963,6 +3638,8 @@ parse_primary:
     lea rsi, [msg_err_expected_rparen]
     call expect_tok
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_free_arm64
     lea rdi, [str_pop_rdi]
     call emit_cstr
     lea rdi, [str_mov_rsi_rax]
@@ -2970,9 +3647,19 @@ parse_primary:
     lea rdi, [str_call_free]
     call emit_cstr
     jmp .L_prim_done
+.L_prim_free_arm64:
+    mov edi, 0xAA0003E1     # mov x1, x0 (size)
+    call arm64_emit_u32
+    xor edi, edi            # pop x0 (ptr)
+    call a64_emit_pop_reg
+    lea rdi, [str_rubix_free_name]
+    call a64_emit_bl_cstr
+    xor edi, edi
+    call arm64_emit_mov_xzr
+    jmp .L_prim_done
 
 .L_prim_user_call:
-    # User-defined function call
+    # User-defined or standard-library function call
     xor r14, r14            # arg count
 
     call get_cur_tok_ptr
@@ -2982,8 +3669,15 @@ parse_primary:
 
 .L_prim_arg_loop:
     call parse_expr
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_arg_push_a64
     lea rdi, [str_push_rax]
     call emit_cstr
+    jmp .L_prim_arg_pushed
+.L_prim_arg_push_a64:
+    xor edi, edi
+    call a64_emit_push_reg
+.L_prim_arg_pushed:
     inc r14
 
     call get_cur_tok_ptr
@@ -3002,10 +3696,13 @@ parse_primary:
     cmp r14, MAX_PARAMS
     jg .L_prim_err_too_many_args
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_call_arm64_args
+
     cmp r14, 6
     jg .L_prim_call_many_args
 
-    # Pop args into System V registers in reverse order
+    # Pop args into System V registers in reverse order (x86-64)
     mov r15, r14
 .L_prim_pop_args:
     cmp r15, 0
@@ -3020,9 +3717,6 @@ parse_primary:
     jmp .L_prim_pop_args
 
 .L_prim_call_many_args:
-    # r14 > 6:
-    # 1. Load first 6 args into registers from stack offsets
-    # arg i (0..5) is at [rsp + (r14 - 1 - i) * 8]
     xor r15, r15
 .L_prim_load_reg_args:
     cmp r15, 6
@@ -3037,7 +3731,7 @@ parse_primary:
     mov rax, r14
     sub rax, 1
     sub rax, r15
-    shl rax, 3              # (r14 - 1 - r15) * 8
+    shl rax, 3
     call emit_int
     lea rdi, [str_close_bracket_nl]
     call emit_cstr
@@ -3045,15 +3739,12 @@ parse_primary:
     jmp .L_prim_load_reg_args
 
 .L_prim_reorder_stack_args:
-    # 2. Reverse the (r14 - 6) stack arguments currently at [rsp..rsp+(k-1)*8]
-    # k = r14 - 6.
-    # Swap [rsp + i*8] with [rsp + (k - 1 - i)*8] for i = 0..(k/2 - 1)
     mov rbx, r14
-    sub rbx, 6              # rbx = k
-    xor r15, r15            # i = 0
+    sub rbx, 6
+    xor r15, r15
 .L_prim_swap_loop:
     mov rax, rbx
-    shr rax, 1              # k / 2
+    shr rax, 1
     cmp r15, rax
     jge .L_prim_do_call
 
@@ -3094,7 +3785,92 @@ parse_primary:
     mov rsi, r13
     call emit_str
     call emit_nl
+    jmp .L_call_cleanup_start
 
+.L_prim_call_arm64_args:
+    cmp r14, 8
+    jg .L_prim_call_a64_many
+
+    # Pop up to 8 args into X0..X7
+    mov r15, r14
+.L_prim_pop_a64_lp:
+    cmp r15, 0
+    je .L_prim_do_call_a64_simple
+    dec r15
+    mov rdi, r15
+    call a64_emit_pop_reg
+    jmp .L_prim_pop_a64_lp
+
+.L_prim_do_call_a64_simple:
+    mov rdi, r12
+    mov rsi, r13
+    call a64_emit_bl_sym
+    jmp .L_call_ret_type_only
+
+.L_prim_call_a64_many:
+    # r14 > 8: each pushed arg occupies 16 bytes at [SP + (r14 - 1 - idx) * 16]
+    # 1. Load X0..X7
+    xor r15, r15
+.L_prim_a64_reg_lp:
+    cmp r15, 8
+    jge .L_prim_a64_stk_prep
+    mov rax, r14
+    sub rax, 1
+    sub rax, r15
+    shl rax, 4              # (r14 - 1 - r15) * 16
+    mov rdi, r15
+    mov esi, 31             # SP
+    mov rdx, rax
+    call a64_emit_ldr_uimm
+    inc r15
+    jmp .L_prim_a64_reg_lp
+
+.L_prim_a64_stk_prep:
+    # K = r14 - 8 stack args, stack_bytes = ((K + 1) & -2) * 8
+    mov rbx, r14
+    sub rbx, 8              # K
+    lea rax, [rbx + 1]
+    and rax, -2
+    shl rax, 3              # stack_bytes (multiple of 16)
+    push rax                # save stack_bytes
+    mov rdi, rax
+    call a64_emit_sub_sp
+
+    xor r15, r15            # j = 0 .. K-1
+.L_prim_a64_stk_lp:
+    cmp r15, rbx
+    jge .L_prim_a64_stk_call
+    mov rax, rbx
+    sub rax, 1
+    sub rax, r15
+    shl rax, 4              # (K - 1 - j) * 16
+    add rax, [rsp]          # + stack_bytes
+    mov edi, 9              # X9
+    mov esi, 31             # SP
+    mov rdx, rax
+    call a64_emit_ldr_uimm
+
+    mov edi, 9              # X9
+    mov esi, 31             # SP
+    mov rdx, r15
+    shl rdx, 3              # j * 8
+    call a64_emit_str_uimm
+    inc r15
+    jmp .L_prim_a64_stk_lp
+
+.L_prim_a64_stk_call:
+    mov rdi, r12
+    mov rsi, r13
+    call a64_emit_bl_sym
+
+    pop rdi                 # stack_bytes
+    mov rax, r14
+    shl rax, 4              # r14 * 16
+    add rdi, rax
+    call a64_emit_add_sp
+    jmp .L_call_ret_type_only
+
+.L_call_cleanup_start:
     # Check if this user-defined function has a declared return type
     mov rdi, r12
     mov rsi, r13
@@ -3103,8 +3879,7 @@ parse_primary:
     cmp rax, TYPE_FLOAT
     je .L_call_cleanup
 
-    # Check if this function returns a float:
-    # 1. "int_to_float" (len 12)
+    # Check if built-in / stdlib function returns float
     cmp r13, 12
     jne .L_call_chk_float_pfx
     mov rdi, r12
@@ -3118,7 +3893,6 @@ parse_primary:
     jmp .L_call_cleanup
 
 .L_call_chk_float_pfx:
-    # 2. Starts with "float_" and is NOT "float_to_int"
     cmp r13, 6
     jl .L_call_cleanup
     mov rdi, r12
@@ -3128,7 +3902,6 @@ parse_primary:
     call str_cmp_n
     cmp rax, 0
     jne .L_call_cleanup
-    # It starts with "float_". Is it "float_to_int"?
     cmp r13, 12
     jne .L_call_is_flt_ret
     mov rdi, r12
@@ -3142,17 +3915,21 @@ parse_primary:
     mov QWORD PTR [cur_expr_type], TYPE_FLOAT
 
 .L_call_cleanup:
-    # If r14 > 6, clean up the stack: add rsp, r14 * 8
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_prim_done
     cmp r14, 6
     jle .L_prim_done
 
     lea rdi, [str_add_rsp]
     call emit_cstr
     mov rax, r14
-    shl rax, 3              # r14 * 8
+    shl rax, 3
     call emit_int
     call emit_nl
     jmp .L_prim_done
+
+.L_call_ret_type_only:
+    jmp .L_call_cleanup_start
 
 .L_prim_err_undef:
     lea rdi, [msg_err_undef_var]
@@ -3192,6 +3969,18 @@ parse_primary:
 str_header:           .string ".intel_syntax noprefix\n.text\n"
 str_global:           .string ".global "
 str_colon_nl:         .string ":\n"
+str_start_label:      .string "_start"
+str_lc_dot_prefix:    .string ".LC"
+str_rubix_alloc_name:       .string "__rubix_alloc"
+str_rubix_free_name:        .string "__rubix_free"
+str_rubix_print_int_name:   .string "__rubix_print_int"
+str_rubix_print_str_name:   .string "__rubix_print_str"
+str_rubix_print_char_name:  .string "__rubix_print_char"
+str_rubix_print_float_name: .string "__rubix_print_float"
+str_puts_name:              .string "puts"
+str_argc_sym:               .string "__rubix_argc"
+str_argv_sym:               .string "__rubix_argv"
+str_sys_exit_sym:           .string "__rubix_sys_exit"
 str_push_mov_rbp:     .string "    push rbp\n    mov rbp, rsp\n    sub rsp, "
 str_fn_epilogue:      .string "    xor rax, rax\n    mov rsp, rbp\n    pop rbp\n    ret\n\n"
 str_main_name:        .string "main"

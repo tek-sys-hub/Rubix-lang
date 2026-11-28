@@ -170,6 +170,122 @@ elf64_write:
     jmp elf64_write_linked
 
 # ------------------------------------------------------------------------------
+# 4. Linux ELF64 Executable Writer for AArch64: arm64_elf64_write_linked(rdi: out_buf) -> rax: size
+#    Same ELF64 structure as x86-64, but e_machine = EM_AARCH64 (183)
+# ------------------------------------------------------------------------------
+.globl arm64_elf64_write_linked
+arm64_elf64_write_linked:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r12, rdi                # out_buf
+
+    mov r13, [asm_text_len]
+    add r13, 15
+    and r13, -16                # aligned text_len
+
+    mov r14, [asm_data_len]
+    add r14, 15
+    and r14, -16                # aligned data_len
+
+    mov r15, [asm_bss_len]
+    add r15, 15
+    and r15, -16                # aligned bss_len
+
+    # Virtual addresses
+    # text_va = 0x4000B0
+    # data_va = 0x4000B0 + r13
+    # bss_va  = data_va + r14
+    mov rdi, 0x4000B0
+    lea rsi, [rdi + r13]
+    lea rdx, [rsi + r14]
+    call a64_resolve_relocs
+
+    # Find _start entry vaddr
+    lea rdi, [bw_str_start_linux]
+    mov rsi, 6
+    mov rdx, 0x4000B0
+    lea rcx, [rdx + r13]
+    lea r8, [rcx + r14]
+    call ba_find_sym_vaddr
+    cmp rax, -1
+    jne .Lbw_a64_elf_got_entry
+    # Fallback to "main" or 0x4000B0
+    lea rdi, [bw_str_main]
+    mov rsi, 4
+    mov rdx, 0x4000B0
+    lea rcx, [rdx + r13]
+    lea r8, [rcx + r14]
+    call ba_find_sym_vaddr
+    cmp rax, -1
+    jne .Lbw_a64_elf_got_entry
+    mov rax, 0x4000B0
+.Lbw_a64_elf_got_entry:
+    mov rbx, rax                # e_entry
+
+    # Zero header area (176 bytes)
+    mov rdi, r12
+    mov rsi, 176
+    call memset_zero
+
+    # ELF64 Header (64 bytes)
+    mov DWORD PTR [r12 + 0], 0x464C457F # "\x7FELF"
+    mov BYTE PTR  [r12 + 4], 2          # ELFCLASS64
+    mov BYTE PTR  [r12 + 5], 1          # ELFDATA2LSB
+    mov BYTE PTR  [r12 + 6], 1          # EV_CURRENT
+    mov WORD PTR  [r12 + 16], 2         # ET_EXEC
+    mov WORD PTR  [r12 + 18], 183       # EM_AARCH64
+    mov DWORD PTR [r12 + 20], 1         # EV_CURRENT
+    mov QWORD PTR [r12 + 24], rbx       # e_entry
+    mov QWORD PTR [r12 + 32], 64        # e_phoff
+    mov WORD PTR  [r12 + 52], 64        # e_ehsize
+    mov WORD PTR  [r12 + 54], 56        # e_phentsize
+    mov WORD PTR  [r12 + 56], 1         # e_phnum
+
+    # Program Header PT_LOAD at +64
+    lea rax, [r13 + r14 + 176]          # p_filesz
+    lea rcx, [rax + r15]                # p_memsz
+    mov DWORD PTR [r12 + 64 + 0], 1     # PT_LOAD
+    mov DWORD PTR [r12 + 64 + 4], 7     # PF_R | PF_W | PF_X
+    mov QWORD PTR [r12 + 64 + 8], 0     # p_offset
+    mov QWORD PTR [r12 + 64 + 16], 0x400000 # p_vaddr
+    mov QWORD PTR [r12 + 64 + 24], 0x400000 # p_paddr
+    mov QWORD PTR [r12 + 64 + 32], rax  # p_filesz
+    mov QWORD PTR [r12 + 64 + 40], rcx  # p_memsz
+    mov QWORD PTR [r12 + 64 + 48], 4096 # p_align
+
+    # Zero file body region and copy .text & .data
+    push rax
+    lea rdi, [r12 + 176]
+    lea rsi, [r13 + r14]
+    call memset_zero
+
+    lea rdi, [r12 + 176]
+    lea rsi, [asm_text_buf]
+    mov rdx, [asm_text_len]
+    call memcpy_simple
+
+    lea rdi, [r12 + 176 + r13]
+    lea rsi, [asm_data_buf]
+    mov rdx, [asm_data_len]
+    call memcpy_simple
+    pop rax                     # total file size
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------------------------
 # 2. Windows PE32+ Executable Writer: pe64_write_linked(rdi: out_buf) -> rax: size
 #    ImageBase = 0x400000, .text RVA = 0x1000, FileAlignment = 0x200
 # ------------------------------------------------------------------------------

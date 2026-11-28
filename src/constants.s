@@ -102,3 +102,19 @@
 .equ STRUCT_FIELD_SIZE, 48      # name(32) + name_len(8) + offset(8)
 .equ STRUCT_ENTRY_SIZE, 816     # name(32) + name_len(8) + field_count(8) + 16*48
 
+# AArch64 Condition Codes (for B.cond and CSET)
+.equ A64_COND_EQ, 0
+.equ A64_COND_NE, 1
+.equ A64_COND_HS, 2
+.equ A64_COND_LO, 3
+.equ A64_COND_MI, 4
+.equ A64_COND_PL, 5
+.equ A64_COND_VS, 6
+.equ A64_COND_VC, 7
+.equ A64_COND_HI, 8
+.equ A64_COND_LS, 9
+.equ A64_COND_GE, 10
+.equ A64_COND_LT, 11
+.equ A64_COND_GT, 12
+.equ A64_COND_LE, 13
+

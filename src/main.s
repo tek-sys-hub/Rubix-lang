@@ -108,8 +108,9 @@ cli_input_count:    .quad 0
 .include "src/structs.s"
 .include "src/lexer.s"
 .include "src/parser.s"
-.include "src/asm_emit.s"
 .include "src/builtin_as.s"
+.include "src/asm_emit.s"
+.include "src/arm64_runtime.s"
 .include "src/elf.s"
 
 .section .text
@@ -159,6 +160,8 @@ parse_target_name:
     je .L_ptn_mac
     cmp al, 'd'
     je .L_ptn_mac
+    cmp al, 'a'
+    je .L_ptn_arm64
     mov QWORD PTR [cli_target_os], 1
     ret
 .L_ptn_win:
@@ -166,6 +169,9 @@ parse_target_name:
     ret
 .L_ptn_mac:
     mov QWORD PTR [cli_target_os], 3
+    ret
+.L_ptn_arm64:
+    mov QWORD PTR [cli_target_os], 4
     ret
 
 .global _start
@@ -307,6 +313,7 @@ _start:
 
 .L_begin_pipeline:
     call ba_reset
+    call a64_reset
 
     xor r14, r14                # input index = 0
 .L_inp_loop:
@@ -347,9 +354,23 @@ _start:
     cmp QWORD PTR [cli_emit_asm], 1
     je .L_write_asm_out
 
+    # ARM64 target: machine code bytes already emitted directly, skip text assembler
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_inp_arm64_done
+
     lea rdi, [out_buffer]
     mov rsi, [out_len]
     call ba_assemble_append
+    jmp .L_inp_next
+
+.L_inp_arm64_done:
+    # Copy emitted ARM64 machine code bytes from out_buffer into asm_text_buf
+    lea rdi, [asm_text_buf]
+    lea rsi, [out_buffer]
+    mov rdx, [out_len]
+    call memcpy_simple
+    mov rax, [out_len]
+    mov [asm_text_len], rax
     jmp .L_inp_next
 
 .L_inp_is_asm:
@@ -387,10 +408,18 @@ _start:
     je .L_write_pe_out
     cmp rax, 3
     je .L_write_macho_out
+    cmp rax, 4
+    je .L_write_arm64_out
 
     # Default: Linux ELF64 executable
     lea rdi, [machine_code_buf]
     call elf64_write_linked
+    mov r12, rax
+    jmp .L_write_exec_file
+
+.L_write_arm64_out:
+    lea rdi, [machine_code_buf]
+    call arm64_elf64_write_linked
     mov r12, rax
     jmp .L_write_exec_file
 

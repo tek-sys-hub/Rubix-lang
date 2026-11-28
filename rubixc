@@ -77,7 +77,7 @@ while [ $# -gt 0 ]; do
             echo "  -c                 Compile to ELF64 relocatable object (.o) only, do not link"
             echo "  -S                 Emit x86-64 Intel assembly (.s) only"
             echo "  -g, --debug        Include source location metadata"
-            echo "  -t, --target <os>  Target platform: linux (default), windows, or macos"
+            echo "  -t, --target <os>  Target platform: linux, windows, macos, or arm64"
             echo "  -o <name>          Specify output binary/object/assembly path"
             echo "  -h, --help         Display this help message"
             exit 0
@@ -156,6 +156,9 @@ if [ "$TARGET" = "windows" ] || [ "$TARGET" = "win" ] || [ "$TARGET" = "win64" ]
 elif [ "$TARGET" = "macos" ] || [ "$TARGET" = "darwin" ]; then
     "$COMPILER" "${COMPILER_FLAGS[@]}" -t macos "${INPUTS[@]}" -o "$OUT_BIN"
     echo "[Rubix] Successfully generated macOS Mach-O64 executable: $OUT_BIN"
+elif [ "$TARGET" = "arm64" ] || [ "$TARGET" = "aarch64" ]; then
+    "$COMPILER" "${COMPILER_FLAGS[@]}" -t arm64 "${INPUTS[@]}" -o "$OUT_BIN"
+    echo "[Rubix] Successfully generated ARM64 ELF64 executable: $OUT_BIN"
 else
     "$COMPILER" "${COMPILER_FLAGS[@]}" -t linux "${INPUTS[@]}" -o "$OUT_BIN"
     echo "[Rubix] Successfully generated native ELF64 executable: $OUT_BIN"
@@ -177,6 +180,13 @@ if [ "$RUN_IMMEDIATELY" -eq 1 ]; then
         fi
     elif [ "$TARGET" = "macos" ] || [ "$TARGET" = "darwin" ]; then
         echo "[Rubix] Target is macOS Mach-O64 binary: $OUT_BIN (run on macOS x86_64 or Rosetta 2)"
+    elif [ "$TARGET" = "arm64" ] || [ "$TARGET" = "aarch64" ]; then
+        if command -v qemu-aarch64 >/dev/null 2>&1; then
+            echo "[Rubix] Running via QEMU: qemu-aarch64 $EXEC_BIN"
+            qemu-aarch64 "$EXEC_BIN" "${PROG_ARGS[@]}"
+        else
+            echo "[Rubix] Target is ARM64 ELF64 binary: $OUT_BIN (run on ARM64 hardware or install QEMU to run locally)"
+        fi
     else
         echo "[Rubix] Running $EXEC_BIN :"
         echo "----------------------------------------"

@@ -24,7 +24,7 @@
 
 > **A sovereign systems programming language whose entire compiler is written in 100% pure x86-64 assembly.**  
 > **Zero libc. Zero C. Zero LLVM. Zero Virtual Machines. Zero external toolchains.**  
-> **Produces standalone native executables for Linux ELF64, Windows PE64, and macOS Mach-O64.**
+> **Produces standalone native executables for Linux ELF64, Windows PE64, macOS Mach-O64, and ARM64 ELF64.**
 
 ---
 
@@ -104,6 +104,7 @@ PATH="/nonexistent:$PATH" ./rubixc -r examples/15_floats.ix
   - **Linux ELF64**: Direct Linux kernel `syscall` dispatch for file I/O, process exit, and 64 KB arena bump allocation.
   - **Windows PE64 (`-t windows`)**: Dynamic Process Environment Block (`gs:[0x60]`) resolver that walks `kernel32.dll` export directories without requiring import libraries (`.lib`) or MinGW.
   - **macOS Mach-O64 (`-t macos`)**: Mach-O segment/section layout with Darwin 64-bit syscall offsets (`0x2000000 | sys_id`).
+  - **ARM64 ELF64 (`-t arm64`)**: AArch64 machine code emission with ELF64 executable format (`e_machine = EM_AARCH64`). Linux syscall interface (`svc #0`) with ARM64 calling convention (x0-x7 arguments, x0 return).
 - **Built-in Toolchain**: Embedded assembler and ELF64/Mach-O writer — produces binaries without invoking external `as` or `ld`.
 - **Rich Language Features**:
   - `for` and `while` loops with `break`, `continue`, and arbitrary nesting
@@ -424,7 +425,7 @@ gdb ./hello_dbg
 # Breakpoint 1, main () at examples/01_hello.ix:3
 ```
 
-### 4. Cross-OS Compilation (Windows PE64 & macOS Mach-O64)
+### 4. Cross-OS Compilation (Windows PE64 & macOS Mach-O64 & ARM64 ELF64)
 Produce real 64-bit executables directly on Linux:
 ```bash
 # Windows PE64
@@ -436,6 +437,11 @@ file hello.exe
 ./rubixc -t macos examples/01_hello.ix -o hello_mac
 file hello_mac
 # hello_mac: Mach-O 64-bit x86_64 executable
+
+# ARM64 ELF64
+./rubixc -t arm64 examples/01_hello.ix -o hello_arm64
+file hello_arm64
+# hello_arm64: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV)
 ```
 
 ### 5. Separate Compilation & Static Object Linking
@@ -505,6 +511,9 @@ Use the `./rubixc` compiler driver:
 
 # Compile for macOS Mach-O64
 ./rubixc -t macos examples/01_hello.ix -o hello_mac
+
+# Compile for ARM64 ELF64
+./rubixc -t arm64 examples/01_hello.ix -o hello_arm64
 
 # Compile with DWARF debug info
 ./rubixc -g examples/01_hello.ix -o hello_dbg

@@ -37,24 +37,15 @@ This document tracks completed core systems milestones and open future roadmap i
   - Updated `__rubix_alloc` and `__rubix_free` to store a 16-byte pre-header (`[ptr - 16] = total_size`, `[ptr - 8] = elem_capacity`) while returning a 16-byte-aligned payload pointer compatible with structs and byte buffers.
   - Added runtime bounds checks (`0 <= idx < [arr - 8]`) on array reads and writes, halting cleanly with `Rubix Runtime Error: index out of bounds` (`examples/20_bounds_check.ix`).
 
+### 6. ARM64 (AArch64) Native Code Generation & ELF64 Backend (`src/asm_emit.s`, `src/parser.s`, `src/arm64_runtime.s`, `src/elf.s`)
+* **Status:** Completed
+* **Summary:**
+  - Implemented direct 32-bit AArch64 machine code emission across all statements, expressions, checked integer math, IEEE-754 scalar `f64` operations, >8 parameter calls, structs, and bounds-checked arrays, with forward-reference relocation patching (`B26`, `BR19`, `ADRP+ADD`).
+  - Added a zero-libc AArch64 Linux runtime (`src/arm64_runtime.s` / `lib/runtime_arm64.s`) and `EM_AARCH64` ELF64 executable writer (`-t arm64`).
+
 ---
 
 ## Open Roadmap Issues
-
-### Issue 6: ARM64 (AArch64) Instruction Generation Backend
-* **Difficulty:** Advanced
-* **Area:** Multi-Architecture Support
-* **Target Files:** `src/codegen.s`, `src/parser.s`, `src/elf.s`
-* **Description:**
-  Rubix currently emits x86-64 machine instructions across Linux ELF64, Windows PE64, and macOS Mach-O64.
-* **Goal:**
-  Add an AArch64 code emission and binary writer mode (`--target=arm64-linux`, `--target=arm64-macos`):
-  - Map registers: `x0-x7` for parameters, `x8` / `x16` for syscalls, `sp` and `x29`/`x30` for frame/link registers, `d0-d7` for IEEE-754 floats.
-  - Encode fixed-width 32-bit ARM64 instructions (`ldr`, `str`, `add`, `sub`, `madd`, `sdiv`, `fadd`, `b.cond`, `bl`, `svc`).
-* **Acceptance Criteria:**
-  - Rubix-compiled binaries execute natively on Linux ARM64 and Apple Silicon macOS.
-
----
 
 ### Issue 7: Native Binary DWARF Sections & Source-Line Stack Traces
 * **Difficulty:** Intermediate

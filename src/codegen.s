@@ -331,6 +331,9 @@ append_rodata_and_runtime:
     push rbp
     mov rbp, rsp
 
+    cmp QWORD PTR [cli_target_os], 4
+    je .L_append_arm64_rodata_and_rt
+
     mov rax, [rodata_len]
     cmp rax, 0
     je .L_skip_rodata
@@ -349,6 +352,40 @@ append_rodata_and_runtime:
     sub rsi, rdi
     call emit_str
 
+    mov rsp, rbp
+    pop rbp
+    ret
+
+.L_append_arm64_rodata_and_rt:
+    # Assemble user .rodata (.LC strings & .double constants) into asm_data_buf & asm_syms
+    mov rax, [rodata_len]
+    test rax, rax
+    jz .L_a64_skip_user_rodata
+
+    lea rdi, [str_sec_rodata]
+    call str_len
+    push rax
+    lea rdi, [fn_body_buf]
+    lea rsi, [str_sec_rodata]
+    mov rdx, rax
+    call memcpy_simple
+    pop rcx                     # header len
+
+    lea rdi, [fn_body_buf + rcx]
+    lea rsi, [rodata_buffer]
+    mov rdx, [rodata_len]
+    push rcx
+    call memcpy_simple
+    pop rcx
+
+    lea rdi, [fn_body_buf]
+    mov rsi, [rodata_len]
+    add rsi, rcx
+    call ba_assemble_append
+
+.L_a64_skip_user_rodata:
+    # Emit pure AArch64 runtime functions into out_buffer + runtime data/bss
+    call emit_arm64_runtime
     mov rsp, rbp
     pop rbp
     ret

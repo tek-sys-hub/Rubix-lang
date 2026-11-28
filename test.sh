@@ -156,16 +156,21 @@ grep -q "444" /tmp/rubix_t20_bounds.out
 grep -q "Rubix Runtime Error: index out of bounds" /tmp/rubix_t20_bounds.out
 echo "       Test 20 PASSED!"
 
-# 22. Test Multi-Target Native Writers (-t windows PE64, -t macos Mach-O64, -c ELF64 .o)
-echo "[22/24] Testing Windows PE64 (-t windows), macOS Mach-O64 (-t macos) & Relocatable (-c)..."
+# 22. Test Multi-Target Native Writers (-t windows PE64, -t macos Mach-O64, -t arm64 AArch64, -c ELF64 .o)
+echo "[22/24] Testing Windows PE64, macOS Mach-O64, ARM64 ELF64 & Relocatable (-c)..."
 ./rubixc -t windows examples/01_hello.ix -o test_win_pe
 file test_win_pe.exe | grep -q "PE32+ executable"
 ./rubixc -t macos examples/01_hello.ix -o test_mac_macho
 file test_mac_macho | grep -q "Mach-O 64-bit x86_64 executable"
+./rubixc -t arm64 examples/01_hello.ix -o test_arm64_elf
+file test_arm64_elf | grep -q "ARM aarch64"
+./rubixc -t arm64 examples/comprehensive_large_test.ix -o test_arm64_stress
+file test_arm64_stress | grep -q "ARM aarch64"
 ./rubixc -c examples/01_hello.ix -o test_sep.o
 file test_sep.o | grep -q "ELF 64-bit LSB relocatable"
 ./rubixc test_sep.o -o test_sep_bin
 ./test_sep_bin | grep -q "Hello from Rubix"
+rm -f test_arm64_elf test_arm64_stress
 echo "       Test 21 PASSED!"
 
 # 23. Test Zero-Binutils Toolchain Independence (as & ld blocked)
