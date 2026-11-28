@@ -1,0 +1,116 @@
+# ============================================================================
+# 19_http_server.ix — Minimal Pure-Assembly Runtime HTTP/1.1 Server
+# Uses BSD socket syscalls directly (zero libc).
+# - Default mode (`./19_http_server`): listens on 127.0.0.1:8080 for curl
+# - Self-test mode (`./19_http_server --self-test`): runs loopback client+server
+# ============================================================================
+
+fn build_http_response() {
+    return "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 23\r\nConnection: close\r\n\r\nHello from Rubix HTTP!\n";
+}
+
+fn run_self_test(): int {
+    print_str("--- Rubix BSD Sockets Loopback HTTP/1.1 Self-Test ---\n");
+    # AF_INET = 2, SOCK_STREAM = 1, IPPROTO_TCP = 0
+    let srv_fd: int = socket(2, 1, 0);
+    if (srv_fd < 0) {
+        print_str("FAIL: socket() failed\n");
+        return 1;
+    }
+    setsockopt_reuseaddr(srv_fd);
+
+    # 127.0.0.1 = 0x7f000001 = 2130706433, try ports 18989..18999
+    let port: int = 18989;
+    let bound: int = -1;
+    let addr: int = 0;
+    while (port < 19000 && bound != 0) {
+        addr = sockaddr_in(port, 2130706433);
+        bound = bind(srv_fd, addr, 16);
+        if (bound != 0) {
+            port = port + 1;
+        }
+    }
+    if (bound != 0) {
+        print_str("FAIL: bind() failed\n");
+        file_close(srv_fd);
+        return 1;
+    }
+
+    if (listen(srv_fd, 4) < 0) {
+        print_str("FAIL: listen() failed\n");
+        file_close(srv_fd);
+        return 1;
+    }
+
+    # Connect loopback client socket to the listening server socket
+    let cli_fd: int = socket(2, 1, 0);
+    if (connect(cli_fd, addr, 16) < 0) {
+        print_str("FAIL: connect() failed\n");
+        file_close(cli_fd);
+        file_close(srv_fd);
+        return 1;
+    }
+
+    let req = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    send(cli_fd, req, str_len(req), 0);
+
+    let conn_fd: int = accept(srv_fd, 0, 0);
+    if (conn_fd < 0) {
+        print_str("FAIL: accept() failed\n");
+        file_close(cli_fd);
+        file_close(srv_fd);
+        return 1;
+    }
+
+    let req_buf = alloc(512);
+    let n_req: int = recv(conn_fd, req_buf, 511, 0);
+
+    let resp = build_http_response();
+    send(conn_fd, resp, str_len(resp), 0);
+    file_close(conn_fd);
+
+    let resp_buf = alloc(512);
+    let n_resp: int = recv(cli_fd, resp_buf, 511, 0);
+
+    file_close(cli_fd);
+    file_close(srv_fd);
+
+    if (n_req <= 0 || n_resp <= 0) {
+        print_str("FAIL: empty HTTP payload\n");
+        return 1;
+    }
+
+    file_write(1, resp_buf, n_resp);
+    print_str("ALL BSD SOCKET HTTP TESTS PASSED\n");
+    return 0;
+}
+
+fn main(): int {
+    if (argc() > 1) {
+        return run_self_test();
+    }
+
+    let srv_fd: int = socket(2, 1, 0);
+    setsockopt_reuseaddr(srv_fd);
+    let addr: int = sockaddr_in(8080, 2130706433);
+    if (bind(srv_fd, addr, 16) < 0) {
+        print_str("Failed to bind 127.0.0.1:8080\n");
+        return 1;
+    }
+    listen(srv_fd, 16);
+    print_str("Rubix HTTP/1.1 Server listening on http://127.0.0.1:8080 ...\n");
+
+    let req_buf = alloc(2048);
+    let resp = build_http_response();
+    let resp_len: int = str_len(resp);
+
+    while (true) {
+        let client_fd: int = accept(srv_fd, 0, 0);
+        if (client_fd >= 0) {
+            recv(client_fd, req_buf, 2047, 0);
+            send(client_fd, resp, resp_len, 0);
+            file_close(client_fd);
+        }
+    }
+    return 0;
+}

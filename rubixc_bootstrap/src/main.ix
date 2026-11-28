@@ -1,6 +1,9 @@
 # ==============================================================================
-# Rubix Bootstrap Compiler: Main Driver & CLI
+# Rubix Self-Hosted Compiler (Stage 1+): Main Driver, Module Loader & CLI
 # Written in 100% Pure Rubix (.ix)
+# Usage:
+#   ./rubixc_native <input.ix> [output.s]   (Compiles any Rubix program + imports)
+#   ./rubixc_native                         (Runs built-in self-hosting demo)
 # ==============================================================================
 
 import "rubixc_bootstrap/src/tokens.ix";
@@ -9,50 +12,186 @@ import "rubixc_bootstrap/src/codegen.ix";
 import "rubixc_bootstrap/src/lexer.ix";
 import "rubixc_bootstrap/src/parser.ix";
 
-fn compile_source_to_asm(input_path: int, output_path: int): bool {
-    # 1. Open input file: O_RDONLY = 0
-    let in_fd = file_open(input_path, 0, 0);
-    if (in_fd < 0) {
+fn cstr_eq_range(cstr: int, buf: int, len: int): bool {
+    let sl = str_len(cstr);
+    if (sl != len) {
+        return false;
+    }
+    let i = 0;
+    while (i < len) {
+        if (mem_get_u8(cstr, i) != mem_get_u8(buf, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn already_imported(imp_buf: int, imp_count: int, path: int): bool {
+    let plen = str_len(path);
+    let i = 0;
+    while (i < imp_count) {
+        let entry = imp_buf + i * 256;
+        if (cstr_eq_range(entry, path, plen)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn record_imported(imp_buf: int, imp_count_box: int, path: int) {
+    let idx = imp_count_box[0];
+    let dst = imp_buf + idx * 256;
+    str_copy(dst, path);
+    imp_count_box[0] = idx + 1;
+}
+
+fn load_file_recursive_ix(path: int, src_buf: int, src_len_box: int, max_src: int, imp_buf: int, imp_count_box: int): bool {
+    if (already_imported(imp_buf, imp_count_box[0], path)) {
+        return true;
+    }
+    record_imported(imp_buf, imp_count_box, path);
+
+    let fd = file_open(path, 0, 0);
+    if (fd < 0) {
         print_str("Error: Failed to open input file: ");
-        print_str(input_path);
+        print_str(path);
         print_str("\n");
         return false;
     }
 
-    # Allocate 1MB source buffer
-    let max_src = 1048576;
-    let src_buf = alloc(max_src);
-    let bytes_read = file_read(in_fd, src_buf, max_src - 1);
-    file_close(in_fd);
+    let chunk_start = src_len_box[0];
+    let nread = file_read(fd, src_buf + chunk_start, max_src - chunk_start - 2);
+    file_close(fd);
+    if (nread < 0) {
+        return false;
+    }
 
-    if (bytes_read <= 0) {
-        print_str("Error: Source file is empty or could not be read\n");
+    mem_set_u8(src_buf, chunk_start + nread, 10);
+    let chunk_end = chunk_start + nread + 1;
+    src_len_box[0] = chunk_end;
+
+    # Scan newly loaded chunk for top-level module imports, skipping comments & strings
+    let cur = chunk_start;
+    let at_line_head = true;
+    while (cur < chunk_end) {
+        let ch = mem_get_u8(src_buf, cur);
+        if (ch == 10) {
+            at_line_head = true;
+            cur = cur + 1;
+            continue;
+        }
+        if (ch == 32 || ch == 9 || ch == 13) {
+            cur = cur + 1;
+            continue;
+        }
+        if (ch == 35) {
+            while (cur < chunk_end && mem_get_u8(src_buf, cur) != 10) {
+                cur = cur + 1;
+            }
+            continue;
+        }
+        if (ch == 34) {
+            cur = cur + 1;
+            while (cur < chunk_end && mem_get_u8(src_buf, cur) != 34) {
+                if (mem_get_u8(src_buf, cur) == 92) { cur = cur + 1; }
+                cur = cur + 1;
+            }
+            if (cur < chunk_end) { cur = cur + 1; }
+            at_line_head = false;
+            continue;
+        }
+
+        if (at_line_head && cur + 8 < chunk_end && match_keyword(src_buf, cur, 6, "import", 6)) {
+            let after_kw = mem_get_u8(src_buf, cur + 6);
+            if (after_kw == 32 || after_kw == 9) {
+                let imp_start = cur;
+                cur = cur + 6;
+                while (cur < chunk_end && (mem_get_u8(src_buf, cur) == 32 || mem_get_u8(src_buf, cur) == 9)) {
+                    cur = cur + 1;
+                }
+                if (cur < chunk_end && mem_get_u8(src_buf, cur) == 34) {
+                    cur = cur + 1;
+                    let p_start = cur;
+                    while (cur < chunk_end && mem_get_u8(src_buf, cur) != 34 && mem_get_u8(src_buf, cur) != 10) {
+                        cur = cur + 1;
+                    }
+                    let p_len = cur - p_start;
+                    let sub_path = alloc(256);
+                    let k = 0;
+                    while (k < p_len) {
+                        mem_set_u8(sub_path, k, mem_get_u8(src_buf, p_start + k));
+                        k = k + 1;
+                    }
+                    mem_set_u8(sub_path, p_len, 0);
+
+                    if (cur < chunk_end && mem_get_u8(src_buf, cur) == 34) {
+                        cur = cur + 1;
+                    }
+                    while (cur < chunk_end && (mem_get_u8(src_buf, cur) == 32 || mem_get_u8(src_buf, cur) == 9 || mem_get_u8(src_buf, cur) == 59)) {
+                        cur = cur + 1;
+                    }
+
+                    # Blank out the `import "..." ;` directive in-place
+                    let b = imp_start;
+                    while (b < cur) {
+                        if (mem_get_u8(src_buf, b) != 10) {
+                            mem_set_u8(src_buf, b, 32);
+                        }
+                        b = b + 1;
+                    }
+
+                    if (!load_file_recursive_ix(sub_path, src_buf, src_len_box, max_src, imp_buf, imp_count_box)) {
+                        free(sub_path, 256);
+                        return false;
+                    }
+                    free(sub_path, 256);
+                    continue;
+                }
+            }
+        }
+
+        at_line_head = false;
+        cur = cur + 1;
+    }
+
+    return true;
+}
+
+fn compile_source_to_asm(input_path: int, output_path: int): bool {
+    let max_src = 4194304;
+    let src_buf = alloc(max_src);
+    let src_len_box = alloc(8);
+    src_len_box[0] = 0;
+
+    let imp_buf = alloc(256 * 256);
+    let imp_count_box = alloc(8);
+    imp_count_box[0] = 0;
+
+    if (!load_file_recursive_ix(input_path, src_buf, src_len_box, max_src, imp_buf, imp_count_box)) {
         free(src_buf, max_src);
         return false;
     }
 
-    # Null terminate source buffer
+    let bytes_read = src_len_box[0];
     mem_set_u8(src_buf, bytes_read, 0);
 
-    print_str("[Rubix-in-Rubix] Lexing source file (");
+    print_str("[Rubix-in-Rubix] Lexing source (");
     print(bytes_read);
     print_str(" bytes)...\n");
 
-    # 2. Run Lexer (returns int heap pointer to LexerResult: [kinds, poss, lens, lines, count])
-    let lex_res = lex_source(src_buf, bytes_read, 65536);
+    let lex_res = lex_source(src_buf, bytes_read, 262144);
     let tok_count = mem_get_u64(lex_res, 32);
     print_str("[Rubix-in-Rubix] Emitted ");
     print(tok_count);
     print_str(" tokens\n");
 
-    # 3. Run Parser & Assembly Generator
     print_str("[Rubix-in-Rubix] Parsing & Emitting x86-64 assembly...\n");
-    let em = emitter_create(2097152); # 2MB assembly buffer
+    let em = emitter_create(8388608);
     let p = parser_create(src_buf, bytes_read, lex_res, em);
     parse_full_program(p);
 
-    # 4. Write output assembly file
-    # O_WRONLY | O_CREAT | O_TRUNC = 577, Mode 0644 = 420
     let out_fd = file_open(output_path, 577, 420);
     if (out_fd < 0) {
         print_str("Error: Failed to open output file for writing: ");
@@ -78,15 +217,27 @@ fn compile_source_to_asm(input_path: int, output_path: int): bool {
     return true;
 }
 
-fn main() {
+fn main(): int {
+    let ac = argc();
+    if (ac >= 2) {
+        let in_path = argv(1);
+        let out_path = "out.s";
+        if (ac >= 3) {
+            out_path = argv(2);
+        }
+        if (compile_source_to_asm(in_path, out_path)) {
+            return 0;
+        }
+        return 1;
+    }
+
     print_str("================================================================\n");
-    print_str("     Rubix Self-Hosted Compiler v1.0 (Written in Pure Rubix)   \n");
+    print_str("     Rubix Self-Hosted Compiler v2.0 (Written in Pure Rubix)   \n");
     print_str("================================================================\n");
 
     let demo_input = "demo_prog.ix";
     let demo_output = "demo_prog.s";
 
-    # Create a test input program to compile
     let test_fd = file_open(demo_input, 577, 420);
     let code = "fn test_math(): int {\n    let a = 100;\n    let b = 50;\n    let c = a * 2 + b / 5;\n    return c;\n}\nfn main(): int {\n    let ans = test_math();\n    return ans;\n}\n";
     file_write(test_fd, code, str_len(code));

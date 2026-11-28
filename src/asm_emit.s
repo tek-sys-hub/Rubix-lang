@@ -1351,6 +1351,565 @@ emit_cvtsi2sd_xmm_reg:
     ret
 
 # ------------------------------------------------------------
+# emit_push_rax - push rax (50)
+# ------------------------------------------------------------
+emit_push_rax:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x50
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_mov_rbx_rax - mov rbx, rax (48 89 C3)
+# ------------------------------------------------------------
+emit_mov_rbx_rax:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x48
+    call emit_byte
+    mov rdi, 0x89
+    call emit_byte
+    mov rdi, 0xC3
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_pop_rax - pop rax (58)
+# ------------------------------------------------------------
+emit_pop_rax:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x58
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_setl_al - setl al + movzx rax, al (0F 9C C0 + 0F B6 C0)
+# ------------------------------------------------------------
+emit_setl_al:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9C
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0xB6
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_setle_al - setle al + movzx rax, al (0F 9E C0 + 0F B6 C0)
+# ------------------------------------------------------------
+emit_setle_al:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9E
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0xB6
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_setg_al - setg al + movzx rax, al (0F 9F C0 + 0F B6 C0)
+# ------------------------------------------------------------
+emit_setg_al:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9F
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0xB6
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_setge_al - setge al + movzx rax, al (0F 9D C0 + 0F B6 C0)
+# ------------------------------------------------------------
+emit_setge_al:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9D
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0xB6
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_float_cmp - movq xmm0, rax; movq xmm1, rbx; ucomisd xmm0, xmm1
+# ------------------------------------------------------------
+emit_float_cmp:
+    push rbp
+    mov rbp, rsp
+    # movq xmm0, rax (F3 0F 7E C0)
+    mov rdi, 0xF3
+    call emit_byte
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x7E
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    # movq xmm1, rbx (F3 0F 7E CB)
+    mov rdi, 0xF3
+    call emit_byte
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x7E
+    call emit_byte
+    mov rdi, 0xCB
+    call emit_byte
+    # ucomisd xmm0, xmm1 (F2 0F 2E C1)
+    mov rdi, 0xF2
+    call emit_byte
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x2E
+    call emit_byte
+    mov rdi, 0xC1
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_float_sete - sete al + setnp dl + and al, dl + movzx rax, al
+# ------------------------------------------------------------
+emit_float_sete:
+    push rbp
+    mov rbp, rsp
+    # sete al (0F 94 C0)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x94
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    # setnp dl (0F 9B D2)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9B
+    call emit_byte
+    mov rdi, 0xD2
+    call emit_byte
+    # and al, dl (20 D2)
+    mov rdi, 0x20
+    call emit_byte
+    mov rdi, 0xD2
+    call emit_byte
+    # movzx rax, al (0F B6 C0)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0xB6
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_float_setne - setne al + setp dl + or al, dl + movzx rax, al
+# ------------------------------------------------------------
+emit_float_setne_al:
+    push rbp
+    mov rbp, rsp
+    # setne al (0F 95 C0)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x95
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    # setp dl (0F 9A D2)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9A
+    call emit_byte
+    mov rdi, 0xD2
+    call emit_byte
+    # or al, dl (0A D2)
+    mov rdi, 0x0A
+    call emit_byte
+    mov rdi, 0xD2
+    call emit_byte
+    # movzx rax, al (0F B6 C0)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0xB6
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_float_setl - setl al + setp dl + or al, dl + movzx rax, al
+# ------------------------------------------------------------
+emit_float_setl_al:
+    push rbp
+    mov rbp, rsp
+    # setl al (0F 9C C0)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9C
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    # setp dl (0F 9A D2)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9A
+    call emit_byte
+    mov rdi, 0xD2
+    call emit_byte
+    # or al, dl (0A D2)
+    mov rdi, 0x0A
+    call emit_byte
+    mov rdi, 0xD2
+    call emit_byte
+    # movzx rax, al (0F B6 C0)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0xB6
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_float_setle - setle al + setp dl + or al, dl + movzx rax, al
+# ------------------------------------------------------------
+emit_float_setle_al:
+    push rbp
+    mov rbp, rsp
+    # setle al (0F 9E C0)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9E
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    # setp dl (0F 9A D2)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9A
+    call emit_byte
+    mov rdi, 0xD2
+    call emit_byte
+    # or al, dl (0A D2)
+    mov rdi, 0x0A
+    call emit_byte
+    mov rdi, 0xD2
+    call emit_byte
+    # movzx rax, al (0F B6 C0)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0xB6
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_float_setg - setg al + setp dl + or al, dl + movzx rax, al
+# ------------------------------------------------------------
+emit_float_setg_al:
+    push rbp
+    mov rbp, rsp
+    # setg al (0F 9F C0)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9F
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    # setp dl (0F 9A D2)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9A
+    call emit_byte
+    mov rdi, 0xD2
+    call emit_byte
+    # or al, dl (0A D2)
+    mov rdi, 0x0A
+    call emit_byte
+    mov rdi, 0xD2
+    call emit_byte
+    # movzx rax, al (0F B6 C0)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0xB6
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_float_setge - setge al + setp dl + or al, dl + movzx rax, al
+# ------------------------------------------------------------
+emit_float_setge_al:
+    push rbp
+    mov rbp, rsp
+    # setge al (0F 9D C0)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9D
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    # setp dl (0F 9A D2)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x9A
+    call emit_byte
+    mov rdi, 0xD2
+    call emit_byte
+    # or al, dl (0A D2)
+    mov rdi, 0x0A
+    call emit_byte
+    mov rdi, 0xD2
+    call emit_byte
+    # movzx rax, al (0F B6 C0)
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0xB6
+    call emit_byte
+    mov rdi, 0xC0
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_mov_rbx_rax_pop_rax_cmp - mov rbx, rax; pop rax; cmp rax, rbx
+# ------------------------------------------------------------
+emit_mov_rbx_rax_pop_rax_cmp:
+    push rbp
+    mov rbp, rsp
+    # mov rbx, rax (48 89 C3)
+    mov rdi, 0x48
+    call emit_byte
+    mov rdi, 0x89
+    call emit_byte
+    mov rdi, 0xC3
+    call emit_byte
+    # pop rax (58)
+    mov rdi, 0x58
+    call emit_byte
+    # cmp rax, rbx (48 39 D8)
+    mov rdi, 0x48
+    call emit_byte
+    mov rdi, 0x39
+    call emit_byte
+    mov rdi, 0xD8
+    call emit_byte
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_jmp_label - jmp rel32 (E9 imm32)
+# ------------------------------------------------------------
+emit_jmp_label:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0xE9
+    call emit_byte
+    mov rsi, rdi
+    call emit_u32
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_je_label - je rel32 (0F 84 imm32)
+# ------------------------------------------------------------
+emit_je_label:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x84
+    call emit_byte
+    mov rsi, rdi
+    call emit_u32
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_jne_label - jne rel32 (0F 85 imm32)
+# ------------------------------------------------------------
+emit_jne_label:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x85
+    call emit_byte
+    mov rsi, rdi
+    call emit_u32
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_jl_label - jl rel32 (0F 8C imm32)
+# ------------------------------------------------------------
+emit_jl_label:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x8C
+    call emit_byte
+    mov rsi, rdi
+    call emit_u32
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_jle_label - jle rel32 (0F 8E imm32)
+# ------------------------------------------------------------
+emit_jle_label:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x8E
+    call emit_byte
+    mov rsi, rdi
+    call emit_u32
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_jg_label - jg rel32 (0F 8F imm32)
+# ------------------------------------------------------------
+emit_jg_label:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x8F
+    call emit_byte
+    mov rsi, rdi
+    call emit_u32
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_jge_label - jge rel32 (0F 8D imm32)
+# ------------------------------------------------------------
+emit_jge_label:
+    push rbp
+    mov rbp, rsp
+    mov rdi, 0x0F
+    call emit_byte
+    mov rdi, 0x8D
+    call emit_byte
+    mov rsi, rdi
+    call emit_u32
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# ------------------------------------------------------------
+# emit_raw(rdi: ptr, rsi: len) - copy raw bytes to output buffer
+# ------------------------------------------------------------
+emit_raw:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+
+    mov r12, rdi                # src ptr
+    mov r13, rsi                # len
+
+    mov rax, [emit_len_ptr]
+    mov rbx, [rax]              # current length
+    mov rcx, [emit_max_size]
+    lea rdx, [rbx + r13]
+    cmp rdx, rcx
+    jge .L_emit_raw_overflow
+
+    mov rax, [emit_buf_ptr]
+    lea rdi, [rax + rbx]        # dst
+    mov rsi, r12                # src
+    mov rdx, r13                # len
+    call str_copy
+
+    mov rax, [emit_len_ptr]
+    add [rax], r13
+
+    pop r13
+    pop r12
+    pop rbx
+    mov rsp, rbp
+    pop rbp
+    ret
+
+.L_emit_raw_overflow:
+    lea rdi, [msg_err_emit_overflow]
+    mov rsi, [cur_line]
+    call compiler_panic
+
+# ------------------------------------------------------------
 # Data section - messages are in elf.s
 # ------------------------------------------------------------
 

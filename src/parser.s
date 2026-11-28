@@ -265,7 +265,7 @@ parse_program:
     mov QWORD PTR [last_loc_line], 0
 
     # Initialize default code emission to out_buffer
-    call emit_to_out
+    # Variables already set in main.s before parse_program call
 
     # Pre-collect user-defined function names so they can override built-in print
     call collect_user_functions
@@ -509,7 +509,11 @@ parse_fn:
     lea rsi, [msg_err_expected_lbrace]
     call expect_tok
 
-    # Redirect code emission into temporary fn_body_buf while compiling body
+    # Reset fn_body_len and redirect code emission into temporary fn_body_buf while compiling body
+    mov QWORD PTR [fn_body_len], 0
+    lea rdi, [fn_body_buf]
+    lea rsi, [fn_body_len]
+    mov rdx, FN_BODY_BUF_SIZE
     call emit_to_fn
 
     # Enter function root scope
@@ -604,6 +608,9 @@ parse_fn:
     call scope_exit
 
     # Switch emission back to out_buffer
+    lea rdi, [out_buffer]
+    lea rsi, [out_len]
+    mov rdx, OUT_BUF_SIZE
     call emit_to_out
 
     # Calculate dynamic stack frame size
@@ -2496,11 +2503,8 @@ parse_primary:
 
 .L_prim_arr_empty:
     call advance_token      # skip ']'
-    lea rdi, [str_mov_rdi_imm]
+    lea rdi, [str_xor_rax_rax]
     call emit_cstr
-    mov rax, 8
-    call emit_int
-    call emit_nl
     lea rdi, [str_call_alloc]
     call emit_cstr
     jmp .L_prim_done
@@ -3191,7 +3195,7 @@ str_colon_nl:         .string ":\n"
 str_push_mov_rbp:     .string "    push rbp\n    mov rbp, rsp\n    sub rsp, "
 str_fn_epilogue:      .string "    xor rax, rax\n    mov rsp, rbp\n    pop rbp\n    ret\n\n"
 str_main_name:        .string "main"
-str_start_entry:      .string ".global _start, _start_linux, _start_windows, _start_macos\n_start:\n_start_linux:\n    mov QWORD PTR [rubix_host_os], 1\n    jmp _start_common\n_start_windows:\n    mov QWORD PTR [rubix_host_os], 2\n    jmp _start_common\n_start_macos:\n    mov QWORD PTR [rubix_host_os], 3\n    jmp _start_common\n_start_common:\n    cmp QWORD PTR [rubix_host_os], 2\n    jne .L_init_skip_win\n    call __rubix_win64_init\n.L_init_skip_win:\n    call main\n    mov rdi, rax\n    jmp __rubix_sys_exit\n\n"
+str_start_entry:      .string ".global _start, _start_linux, _start_windows, _start_macos\n_start:\n_start_linux:\n    mov QWORD PTR [rubix_host_os], 1\n    mov rax, QWORD PTR [rsp]\n    mov QWORD PTR [__rubix_argc], rax\n    lea rax, [rsp + 8]\n    mov QWORD PTR [__rubix_argv], rax\n    jmp _start_common\n_start_windows:\n    mov QWORD PTR [rubix_host_os], 2\n    jmp _start_common\n_start_macos:\n    mov QWORD PTR [rubix_host_os], 3\n    mov rax, QWORD PTR [rsp]\n    mov QWORD PTR [__rubix_argc], rax\n    lea rax, [rsp + 8]\n    mov QWORD PTR [__rubix_argv], rax\n    jmp _start_common\n_start_common:\n    cmp QWORD PTR [rubix_host_os], 2\n    jne .L_init_skip_win\n    call __rubix_win64_init\n.L_init_skip_win:\n    and rsp, -16\n    call main\n    mov rdi, rax\n    jmp __rubix_sys_exit\n\n"
 
 str_mov_qword_rbp:    .string "    mov QWORD PTR [rbp - "
 str_close_bracket_comma: .string "], "
@@ -3244,10 +3248,10 @@ str_jmp_loop_start:   .string "    jmp .L_loop_"
 str_label_loop_end:   .string ".L_loop_end_"
 
 str_mov_rbx_rbp:          .string "    mov rbx, QWORD PTR [rbp - "
-str_store_array_elem:     .string "    pop rcx\n    mov QWORD PTR [rbx + rcx * 8], rax\n"
-str_load_array_elem:      .string "    mov rax, QWORD PTR [rbx + rax * 8]\n"
+str_store_array_elem:     .string "    pop rcx\n    cmp rcx, 0\n    jl __rubix_bounds_error\n    cmp rcx, QWORD PTR [rbx - 8]\n    jge __rubix_bounds_error\n    mov QWORD PTR [rbx + rcx * 8], rax\n"
+str_load_array_elem:      .string "    cmp rax, 0\n    jl __rubix_bounds_error\n    cmp rax, QWORD PTR [rbx - 8]\n    jge __rubix_bounds_error\n    mov rax, QWORD PTR [rbx + rax * 8]\n"
 str_mov_rdi_imm:          .string "    mov rdi, "
-str_call_alloc_save_rbx:  .string "    mov rdi, rax\n    call __rubix_alloc\n    mov rbx, rax\n"
+str_call_alloc_save_rbx:  .string "    call __rubix_alloc\n    mov rbx, rax\n"
 str_call_alloc:           .string "    mov rdi, rax\n    call __rubix_alloc\n"
 str_mov_rax_rbx:          .string "    mov rax, rbx\n"
 str_pop_rdx:              .string "    pop rdx\n"
@@ -3366,3 +3370,5 @@ msg_err_float_modulo: .string "Floating point modulo is not supported"
 str_float_prefix:    .string "float_"
 str_int_to_float:    .string "int_to_float"
 str_float_to_int:    .string "float_to_int"
+str_int_to_float_rax: .string "    call int_to_float\n"
+str_float_to_int_rax: .string "    call float_to_int\n"

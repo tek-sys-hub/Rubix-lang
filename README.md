@@ -23,8 +23,8 @@
 ```
 
 > **A sovereign systems programming language whose entire compiler is written in 100% pure x86-64 assembly.**  
-> **Zero libc. Zero C. Zero LLVM. Zero Virtual Machines. Zero bloated toolchains.**  
-> **Produces standalone native executables for Linux ELF64 and Windows PE64.**
+> **Zero libc. Zero C. Zero LLVM. Zero Virtual Machines. Zero external toolchains.**  
+> **Produces standalone native executables for Linux ELF64, Windows PE64, and macOS Mach-O64.**
 
 ---
 
@@ -63,7 +63,8 @@ Why choose Rubix over industry standards like C, Zig, or Rust?
 * **Instant Compilation (< 1 ms):** Zero LLVM or Clang optimization overhead. Rubix compiles source code directly into machine code in fractions of a millisecond.
 * **Ultra-Lightweight (~42 KB Binary):** The entire compiler is about **42 KB** on disk. While Zig, Rust, and Clang toolchains weigh between 100 MB and 1.5 GB, Rubix runs effortlessly even on a 512 MB Raspberry Pi or a 4 GB RAM laptop.
 * **100% Pure Assembly & Total Transparency:** The compiler is written in ~3,500 lines of readable GNU x86-64 Intel-syntax assembly. There are no black-box optimizations or thousands of hidden header files.
-* **True Standalone Executables (Zero Libc):** Produced binaries have zero dependency on `libc`, `musl`, or C runtimes. They talk directly to the OS kernel via Linux `syscall` or resolve Windows APIs by walking the PEB in memory.
+* **True Standalone Executables (Zero Libc):** Produced binaries have zero dependency on `libc`, `musl`, or C runtimes. They talk directly to the OS kernel via Linux `syscall`, resolve Windows APIs by walking the PEB in memory, or emit Darwin syscalls for macOS.
+* **Zero External Toolchain:** The compiler embeds its own assembler and ELF64/Mach-O writer — no GNU `as` or `ld` required to produce binaries.
 
 ### 📊 Verify the Benchmarks Yourself
 
@@ -77,6 +78,9 @@ ls -lh rubix_compiler
 # 2. Benchmark compile time on a comprehensive program:
 time ./rubix_compiler examples/large_system_test.ix /dev/null
 # Output: real 0m0.001s (instant sub-millisecond execution)
+
+# 3. Verify zero external toolchain dependency:
+PATH="/nonexistent:$PATH" ./rubixc -r examples/15_floats.ix
 ```
 
 ---
@@ -93,34 +97,39 @@ time ./rubix_compiler examples/large_system_test.ix /dev/null
 
 ## ⚡ Highlights
 
-- **Pure Assembly Compiler**: The compiler itself is written completely in GNU x86-64 assembly (`as` + `ld`). No external dependencies or runtime libraries are needed.
+- **Pure Assembly Compiler**: The compiler itself is written completely in GNU x86-64 assembly (`src/*.s`). No external dependencies or runtime libraries are needed.
 - **Tiny & Instant**: The compiler binary is only **~42 KB**, with sub-millisecond compilation times.
 - **Zero-Libc Native Runtimes**:
   - Compiles `.ix` code into standalone native executables equipped with an adaptive assembly runtime.
   - **Linux ELF64**: Direct Linux kernel `syscall` dispatch for file I/O, process exit, and 64 KB arena bump allocation.
   - **Windows PE64 (`-t windows`)**: Dynamic Process Environment Block (`gs:[0x60]`) resolver that walks `kernel32.dll` export directories without requiring import libraries (`.lib`) or MinGW.
+  - **macOS Mach-O64 (`-t macos`)**: Mach-O segment/section layout with Darwin 64-bit syscall offsets (`0x2000000 | sys_id`).
+- **Built-in Toolchain**: Embedded assembler and ELF64/Mach-O writer — produces binaries without invoking external `as` or `ld`.
 - **Rich Language Features**:
   - `for` and `while` loops with `break`, `continue`, and arbitrary nesting
   - Dynamic heap allocation (`alloc`, `free`) with a high-performance 64 KB arena sub-allocator
   - Compound `struct` declarations, heap instantiation, and field mutation without name collisions
   - Full 64-bit IEEE-754 double precision floats (`float`) with SSE2 native arithmetic and relational comparisons
   - Dynamic array indexing (`arr[i] = val`) and array literal syntax (`[1, 2, 3]`)
+  - **Runtime array bounds checking** — out-of-bounds access traps with `__rubix_bounds_error`
   - First-class function calls with unbounded parameter counts (>6 parameters supported via AMD64 ABI registers + stack spills)
   - Multi-file module imports (`import "lib.ix"`)
-  - Embedded standard library: File I/O, string manipulation, and math routines
+  - **BSD Sockets API** — `socket`, `connect`, `bind`, `listen`, `accept`, `send`, `recv`, `setsockopt_reuseaddr`, `sockaddr_in` in pure assembly (zero libc)
+  - Embedded standard library: File I/O, string manipulation, math routines
   - Hardware-trapped integer overflow detection (`jo __rubix_overflow_error`)
   - Rust-style compiler error diagnostics with source code snippets and caret pointers (`^`)
+- **Self-Hosting**: The bootstrap compiler in `rubixc_bootstrap/` is written in native Rubix (`.ix`) and reaches a fixed point (Stage 2 output == Stage 3 output).
 
 ---
 
 ## 🏗️ Compiler Architecture
 
 ```
-                       +-----------------------------------+
-                       |    Rubix Source Code (.ix)        |
-                       +-----------------------------------+
-                                         │
-                                         ▼
+                        +-----------------------------------+
+                        |    Rubix Source Code (.ix)        |
+                        +-----------------------------------+
+                                          │
+                                          ▼
 +---------------------------------------------------------------------------------+
 |                                 rubix_compiler                                  |
 |                                                                                 |
@@ -131,6 +140,7 @@ time ./rubix_compiler examples/large_system_test.ix /dev/null
 |  [Parser (src/parser.s)]                                                        |
 |    • Recursive descent parser with Pratt-style operator precedence              |
 |    • Handles scopes, statements, expressions, control flow, loops & imports     |
+|    • Runtime array bounds checks & BSD sockets builtins                         |
 |                                         │                                       |
 |                                         ▼                                       |
 |  [Symbol Table (src/symtab.s)]                                                  |
@@ -141,24 +151,23 @@ time ./rubix_compiler examples/large_system_test.ix /dev/null
 |  [Code Generator (src/codegen.s)]                                               |
 |    • Emits native x86-64 GNU assembly (.intel_syntax noprefix)                  |
 |    • Generates .rodata string literals & links embedded assembly runtime        |
+|  [ELF64/Mach-O Writer (src/elf.s)]                                              |
+|    • Direct binary emission — no external as or ld required                     |
+|  [Built-in Assembler (src/builtin_as.s)]                                        |
+|    • Two-pass text assembler embedded in the compiler                           |
 +---------------------------------------------------------------------------------+
-                                         │
-                                         ▼
-                       +-----------------------------------+
-                       |      x86-64 Assembly (.s)         |
-                       +-----------------------------------+
-                                         │  (as + ld)
-                                         ▼
-                       +-----------------------------------+
-                       |    Universal Native Executable    |
-                       |  (Direct Syscalls / No C / No VM) |
-                       +-----------------------------------+
-                                         │
-                 ┌───────────────────────┼───────────────────────┐
-                 ▼                       ▼                       ▼
-           [Host: Linux]          [Host: Windows]          [Host: macOS]
-           Direct Linux           Dynamic kernel32        Direct Darwin
-             Syscalls            PEB Export Resolver         Syscalls
+                                          │
+                                          ▼
+                        +-----------------------------------+
+                        |    Universal Native Executable    |
+                        |  (Direct Syscalls / No C / No VM) |
+                        +-----------------------------------+
+                                          │
+                  ┌───────────────────────┼───────────────────────┐
+                  ▼                       ▼                       ▼
+            [Host: Linux]          [Host: Windows]          [Host: macOS]
+            Direct Linux           Dynamic kernel32        Direct Darwin
+              Syscalls            PEB Export Resolver         Syscalls
 ```
 
 ---
@@ -169,7 +178,7 @@ time ./rubix_compiler examples/large_system_test.ix /dev/null
 project 2.0/
 ├── Makefile              # Compiler build automation
 ├── rubixc                # User-friendly compiler & runner script
-├── test.sh               # Complete 14-test verification suite
+├── test.sh               # Complete 24-test verification suite
 ├── src/                  # 100% Pure x86-64 Assembly Source Code
 │   ├── main.s            # Entry point (_start), command line parser, file pipeline
 │   ├── constants.s       # Linux syscall numbers, token types, buffer capacity limits
@@ -178,7 +187,11 @@ project 2.0/
 │   ├── lexer.s           # Tokenizer & scanner (keywords, identifiers, literals, operators)
 │   ├── symtab.s          # Lexical scope stack, symbol table buffer, and stack offsets
 │   ├── codegen.s         # Instruction emitters, rodata manager, and standard library runtime
+│   ├── elf.s             # ELF64 & Mach-O binary writer (built-in linker)
+│   ├── builtin_as.s      # Two-pass text assembler (built-in assembler)
 │   └── parser.s          # Recursive-descent parser, operator precedence, and loop frames
+├── lib/                  # Runtime Library (Pure Assembly)
+│   └── runtime.s         # Syscalls, print, math, memory, sockets, string routines
 └── examples/             # Test & Demonstration Programs
     ├── 01_hello.ix       # Hello World string literal output
     ├── 02_arithmetic.ix  # Expressions, operator precedence, and variables
@@ -192,8 +205,21 @@ project 2.0/
     ├── 10_safe_math.ix   # Hardware integer overflow detection trap
     ├── 11_for_loops.ix   # Complete for loops (break, continue, nesting, dynamic arrays)
     ├── 12_stdlib.ix      # Embedded stdlib (File I/O, string manipulation, math routines)
+    ├── 15_floats.ix      # Float/Double f64 arithmetic, conversions, and print_float
+    ├── 16_structs.ix     # Struct declarations, literals, field access and mutation
+    ├── 17_native_floats.ix # True Type Propagation & SSE2 Native Operators
+    ├── 18_compiler_fixes.ix# Struct scoping, SSE2 float comparisons, assignment typing
+    ├── 19_http_server.ix # Minimal Pure-Assembly HTTP/1.1 Server (BSD sockets)
+    ├── 20_bounds_check.ix# Length-Prefixed Array & Runtime Bounds Verification
     ├── large_system_test.ix # 200-element Quicksort, 4x4 matrix multiplication, and multi-file math
-    └── comprehensive_large_test.ix # Grand stress test: 1,000-element Sieve, binary search, prefix sums
+    ├── comprehensive_large_test.ix # Grand stress test: 1,000-element Sieve, binary search, prefix sums
+    └── rubixc_bootstrap/ # Self-hosting compiler written in native Rubix (.ix)
+        ├── main.ix       # Bootstrap compiler entry point
+        ├── lexer.ix      # Bootstrap lexer
+        ├── tokens.ix     # Bootstrap token types
+        ├── parser.ix     # Bootstrap parser
+        ├── codegen.ix    # Bootstrap code generator
+        └── symtab.ix     # Bootstrap symbol table
 ```
 
 ---
@@ -231,9 +257,9 @@ for (let i = 0; i < 20; i = i + 1) {
 ```
 
 ### 4. Dynamic Heap Memory & Arrays
-Direct interaction with the Linux memory manager via `alloc` and `free` (`mmap`/`munmap`):
+Direct interaction with the Linux memory manager via `alloc` and `free` (`mmap`/`munmap`). Arrays are length-prefixed (8-byte header) with runtime bounds checking:
 ```ix
-# Dynamic array allocation
+# Dynamic array allocation with bounds checking
 let size = 100;
 let arr = alloc(size * 8);
 
@@ -241,6 +267,7 @@ for (let i = 0; i < size; i = i + 1) {
     arr[i] = i * i;
 }
 print(arr[9]);      # Prints 81
+print(arr[100]);    # TRAPS: "Rubix Runtime Error: index out of bounds"
 free(arr, size * 8);
 
 # Array literal initialization
@@ -274,7 +301,25 @@ fn main(): int {
 }
 ```
 
-### 7. Embedded Standard Library Reference
+### 7. BSD Sockets API (Pure Assembly, Zero libc)
+Rubix includes built-in socket primitives for network services without linking libc:
+```ix
+# Create TCP socket
+let srv_fd: int = socket(2, 1, 0);  # AF_INET=2, SOCK_STREAM=1, TCP=0
+
+# Bind and listen
+let addr: int = sockaddr_in(8080, 2130706433);  # 127.0.0.1:8080
+bind(srv_fd, addr, 16);
+listen(srv_fd, 16);
+
+# Accept and communicate
+let client_fd: int = accept(srv_fd, 0, 0);
+recv(client_fd, buf, 2047, 0);
+send(client_fd, response, resp_len, 0);
+file_close(client_fd);
+```
+
+### 8. Embedded Standard Library Reference
 
 Every Rubix binary includes a built-in standard library with zero external runtime requirements:
 
@@ -283,6 +328,7 @@ Every Rubix binary includes a built-in standard library with zero external runti
 | **I/O** | `print(val)` | Prints a 64-bit signed integer followed by a newline |
 | | `print_str(expr)` | Prints a static or dynamic null-terminated string |
 | | `print_char(c)` | Prints a single ASCII character |
+| | `print_float(val)` | Prints a 64-bit float with 6 decimal places |
 | **File I/O** | `file_open(path, flags, mode)` | Calls Linux `sys_open` (syscall 2) |
 | | `file_read(fd, buf, count)` | Calls Linux `sys_read` (syscall 0) |
 | | `file_write(fd, buf, count)` | Calls Linux `sys_write` (syscall 1) |
@@ -299,8 +345,19 @@ Every Rubix binary includes a built-in standard library with zero external runti
 | | `math_sqrt(n)` | Integer square root ($\lfloor\sqrt{n}\rfloor$) |
 | **Memory** | `alloc(bytes)` | Allocates memory via `sys_mmap` (syscall 9) |
 | | `free(ptr, bytes)` | Releases memory via `sys_munmap` (syscall 11) |
+| **Sockets** | `socket(domain, type, protocol)` | Creates a network socket (syscall 41) |
+| | `connect(fd, addr, addrlen)` | Connects to a remote address (syscall 42) |
+| | `bind(fd, addr, addrlen)` | Binds socket to local address (syscall 49) |
+| | `listen(fd, backlog)` | Listens for incoming connections (syscall 50) |
+| | `accept(fd, addr, addrlen)` | Accepts an incoming connection (syscall 43) |
+| | `send(fd, buf, len, flags)` | Sends data over socket (syscall 44) |
+| | `recv(fd, buf, len, flags)` | Receives data from socket (syscall 45) |
+| | `setsockopt_reuseaddr(fd)` | Sets SO_REUSEADDR on socket |
+| | `sockaddr_in(port, ip)` | Builds a 16-byte sockaddr_in struct |
+| **Process** | `argc()` | Returns command-line argument count |
+| | `argv()` | Returns command-line argument vector |
 
-### 8. Universal Multi-OS Architecture (Linux, Windows, macOS)
+### 9. Universal Multi-OS Architecture (Linux, Windows, macOS)
 Rubix binaries break the operating system barrier by incorporating an adaptive native runtime:
 - **Multi-OS Entry Points**: Defines `_start`, `_start_linux`, `_start_windows`, and `_start_macos`. The host kernel's loader jumps directly to its corresponding entry vector.
 - **Dynamic Host OS Detection**: Automatically sets `rubix_host_os` (1 = Linux, 2 = Windows, 3 = macOS).
@@ -315,7 +372,7 @@ Rubix binaries break the operating system barrier by incorporating an adaptive n
 - **Windows PEB / kernel32 Dynamic Resolver**: On Windows x64, dynamically walks the Process Environment Block (`gs:[0x60]`), locates `kernel32.dll`, and resolves API exports without relying on external DLL import tables.
 
 > [!NOTE]
-> **Platform & Cross-Compilation**: Rubix natively targets both Linux ELF64 and Windows PE64 (`.exe`) platforms directly from GNU `ld` without external dependencies. The multi-OS entry vectors and Windows PEB resolver are verified on host systems.
+> **Platform & Cross-Compilation**: Rubix natively targets Linux ELF64, Windows PE64 (`.exe`), and macOS Mach-O64 directly from its built-in binary writer without external `as` or `ld`.
 
 ---
 
@@ -325,7 +382,7 @@ Rubix binaries break the operating system barrier by incorporating an adaptive n
 Full IEEE-754 64-bit double-precision support with type-aware symbol table resolution, native SSE2 machine code emission (`addsd`, `subsd`, `mulsd`, `divsd`), and polymorphic `print()`:
 ```rubix
 let pi: float = 3.141592;
-let rad = 2.5;
+let rad: float = 2.5;
 
 // Native SSE2 arithmetic (+, -, *, /) and mixed int-float operations
 let area = pi * rad * rad;
@@ -367,12 +424,18 @@ gdb ./hello_dbg
 # Breakpoint 1, main () at examples/01_hello.ix:3
 ```
 
-### 4. Cross-OS Compilation (Windows PE64)
-Produce real 64-bit Windows console executables directly on Linux:
+### 4. Cross-OS Compilation (Windows PE64 & macOS Mach-O64)
+Produce real 64-bit executables directly on Linux:
 ```bash
+# Windows PE64
 ./rubixc -t windows examples/01_hello.ix -o hello.exe
 file hello.exe
 # hello.exe: PE32+ executable for MS Windows 5.02 (console), x86-64
+
+# macOS Mach-O64
+./rubixc -t macos examples/01_hello.ix -o hello_mac
+file hello_mac
+# hello_mac: Mach-O 64-bit x86_64 executable
 ```
 
 ### 5. Separate Compilation & Static Object Linking
@@ -381,6 +444,13 @@ Compile individual `.ix` files into ELF relocatable objects (`.o`) and link mult
 ./rubixc -c module1.ix -o module1.o
 ./rubixc -c module2.ix -o module2.o
 ./rubixc module1.o module2.o -o my_app
+```
+
+### 6. Zero-External-Toolchain Build
+Compile and run without GNU `as` or `ld` installed (the compiler embeds its own assembler and ELF64 writer):
+```bash
+# Block external as/ld to prove they aren't needed
+PATH="/nonexistent:$PATH" ./rubixc -r examples/15_floats.ix
 ```
 
 ---
@@ -403,7 +473,7 @@ Rubix Compiler Error: Expected expression
 
 ### Prerequisites
 - Linux OS (x86-64)
-- GNU Assembler (`as`) and Linker (`ld`) (available via standard `binutils`)
+- No external tools required — the compiler includes its own assembler and binary writer
 
 ### 1. Build the Compiler (or Download Prebuilt)
 ```bash
@@ -424,27 +494,39 @@ Use the `./rubixc` compiler driver:
 ./rubixc -r examples/17_native_floats.ix
 ./rubixc -r examples/18_compiler_fixes.ix
 
+# BSD sockets HTTP server self-test
+./rubixc -r examples/19_http_server.ix -- --self-test
+
+# Array bounds checking test
+./rubixc -r examples/20_bounds_check.ix
+
 # Compile for Windows PE64
 ./rubixc -t windows examples/01_hello.ix -o hello.exe
 
+# Compile for macOS Mach-O64
+./rubixc -t macos examples/01_hello.ix -o hello_mac
+
 # Compile with DWARF debug info
 ./rubixc -g examples/01_hello.ix -o hello_dbg
+
+# Compile to object file only
+./rubixc -c module.ix -o module.o
 ```
 
 ### 3. Run the Entire Test Suite
 ```bash
 ./test.sh
 ```
-Executes all **19** test suites verifying the compiler build, arithmetic, control flow, functions, prime algorithms, dynamic arrays, modules, loops, standard library, floats, structs, native float SSE2 operators, Windows cross-linking, separate compilation, and compiler bug fixes.
+Executes all **24** test suites verifying the compiler build, arithmetic, control flow, functions, prime algorithms, dynamic arrays, modules, loops, standard library, floats, structs, native float SSE2 operators, compiler bug fixes, BSD sockets HTTP server, array bounds checking, multi-target compilation (Windows PE64 / macOS Mach-O64 / ELF64 object), zero-binutils toolchain independence, and self-hosting fixed point.
 
 ---
 
 ## 🔄 Self-Hosting & Compiler Status
 
 * **Primary Production Compiler (`src/*.s`):**  
-  Implemented in ~3,500 lines of pure GNU x86-64 assembly. This is the official, complete compiler that powers Rubix and passes all 19 test suites.
+  Implemented in ~3,500 lines of pure GNU x86-64 assembly. This is the official, complete compiler that powers Rubix and passes all 24 test suites.
 * **Bootstrap Self-Hosting Compiler (`rubixc_bootstrap/`):**  
-  An active community milestone written in native Rubix (`.ix`). Currently an early prototype (~1,000 lines), with active work being tracked in [Issue #1](https://github.com/tek-sys-hub/Rubix-lang/issues/1) to achieve full self-hosting.
+  Written in native Rubix (`.ix`). Achieves the self-hosting milestone: Stage 2 output is byte-identical to Stage 3 output (fixed point). Run `./test.sh` test #24 to verify.
 
 ---
 

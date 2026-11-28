@@ -1,12 +1,6 @@
 # ==============================================================================
 # Rubix Bootstrap Compiler: Lexer (Lexical Analysis)
 # Written in 100% Pure Rubix (.ix)
-# Memory layout for LexerResult heap object (5 QWORDs = 40 bytes):
-#   offset 0  (0x00): tokens_kind array pointer (int)
-#   offset 8  (0x08): tokens_pos array pointer  (int)
-#   offset 16 (0x10): tokens_len array pointer  (int)
-#   offset 24 (0x18): tokens_line array pointer (int)
-#   offset 32 (0x20): count                     (int)
 # ==============================================================================
 
 import "rubixc_bootstrap/src/tokens.ix";
@@ -20,6 +14,13 @@ fn is_whitespace(c: int): bool {
 
 fn is_digit(c: int): bool {
     if (c >= 48 && c <= 57) {
+        return true;
+    }
+    return false;
+}
+
+fn is_hex_digit(c: int): bool {
+    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) {
         return true;
     }
     return false;
@@ -39,7 +40,6 @@ fn is_alnum(c: int): bool {
     return false;
 }
 
-# Substring comparison for keywords
 fn match_keyword(src: int, pos: int, len: int, kw: int, kw_len: int): bool {
     if (len != kw_len) {
         return false;
@@ -56,7 +56,6 @@ fn match_keyword(src: int, pos: int, len: int, kw: int, kw_len: int): bool {
     return true;
 }
 
-# Determine identifier vs keyword
 fn classify_ident(src: int, pos: int, len: int): int {
     if (match_keyword(src, pos, len, "fn", 2)) { return TOK_FN(); }
     if (match_keyword(src, pos, len, "let", 3)) { return TOK_LET(); }
@@ -67,7 +66,7 @@ fn classify_ident(src: int, pos: int, len: int): int {
     if (match_keyword(src, pos, len, "return", 6)) { return TOK_RETURN(); }
     if (match_keyword(src, pos, len, "import", 6)) { return TOK_IMPORT(); }
     if (match_keyword(src, pos, len, "true", 4)) { return TOK_TRUE(); }
-    if (match_keyword(src, pos, len, "false", 4)) { return TOK_FALSE(); }
+    if (match_keyword(src, pos, len, "false", 5)) { return TOK_FALSE(); }
     if (match_keyword(src, pos, len, "break", 5)) { return TOK_BREAK(); }
     if (match_keyword(src, pos, len, "continue", 8)) { return TOK_CONTINUE(); }
     if (match_keyword(src, pos, len, "struct", 6)) { return TOK_STRUCT(); }
@@ -75,6 +74,7 @@ fn classify_ident(src: int, pos: int, len: int): int {
     if (match_keyword(src, pos, len, "char", 4)) { return TOK_CHAR_KW(); }
     if (match_keyword(src, pos, len, "bool", 4)) { return TOK_BOOL_KW(); }
     if (match_keyword(src, pos, len, "float", 5)) { return TOK_FLOAT_KW(); }
+    if (match_keyword(src, pos, len, "double", 6)) { return TOK_FLOAT_KW(); }
     return TOK_IDENT();
 }
 
@@ -91,38 +91,59 @@ fn lex_source(src: int, src_len: int, max_tokens: int): int {
     while (pos < src_len && count < max_tokens - 1) {
         let c = mem_get_u8(src, pos);
 
-        # Skip whitespace
         if (c == 32 || c == 9 || c == 13) {
             pos = pos + 1;
             continue;
         }
-        if (c == 10) { # newline
+        if (c == 10) {
             line = line + 1;
             pos = pos + 1;
             continue;
         }
 
-        # Skip comment (# ...)
+        # Skip '#' or '//' line comments
         if (c == 35) {
             while (pos < src_len && mem_get_u8(src, pos) != 10) {
                 pos = pos + 1;
             }
             continue;
         }
+        if (c == 47 && pos + 1 < src_len && mem_get_u8(src, pos + 1) == 47) {
+            while (pos < src_len && mem_get_u8(src, pos) != 10) {
+                pos = pos + 1;
+            }
+            continue;
+        }
 
-        # Number literal: integer or float (with multiple-dot rejection)
+        # Number literal: hex (0x...), integer, or float
         if (is_digit(c)) {
             let start = pos;
+            if (c == 48 && pos + 1 < src_len && (mem_get_u8(src, pos + 1) == 120 || mem_get_u8(src, pos + 1) == 88)) {
+                pos = pos + 2;
+                while (pos < src_len && is_hex_digit(mem_get_u8(src, pos))) {
+                    pos = pos + 1;
+                }
+                mem_set_u64(kinds, count * 8, TOK_INT());
+                mem_set_u64(poss, count * 8, start);
+                mem_set_u64(lens, count * 8, pos - start);
+                mem_set_u64(lines, count * 8, line);
+                count = count + 1;
+                continue;
+            }
+
             let dot_count = 0;
             while (pos < src_len) {
                 let d = mem_get_u8(src, pos);
-                if (d == 46) { # '.'
-                    dot_count = dot_count + 1;
-                    if (dot_count > 1) {
-                        # Multiple dots in number literal: invalid float, stop number
+                if (d == 46) {
+                    if (dot_count >= 1) {
                         break;
                     }
-                    pos = pos + 1;
+                    if (pos + 1 < src_len && is_digit(mem_get_u8(src, pos + 1))) {
+                        dot_count = dot_count + 1;
+                        pos = pos + 1;
+                    } else {
+                        break;
+                    }
                 } else if (is_digit(d)) {
                     pos = pos + 1;
                 } else {
@@ -159,11 +180,11 @@ fn lex_source(src: int, src_len: int, max_tokens: int): int {
         }
 
         # String literal ("...")
-        if (c == 34) { # '"'
+        if (c == 34) {
             pos = pos + 1;
             let start = pos;
             while (pos < src_len && mem_get_u8(src, pos) != 34) {
-                if (mem_get_u8(src, pos) == 92) { # escape '\'
+                if (mem_get_u8(src, pos) == 92) {
                     pos = pos + 1;
                 }
                 pos = pos + 1;
@@ -174,17 +195,17 @@ fn lex_source(src: int, src_len: int, max_tokens: int): int {
             mem_set_u64(lines, count * 8, line);
             count = count + 1;
             if (pos < src_len) {
-                pos = pos + 1; # skip closing quote
+                pos = pos + 1;
             }
             continue;
         }
 
         # Char literal ('c')
-        if (c == 39) { # '\''
+        if (c == 39) {
             pos = pos + 1;
             let start = pos;
             if (pos < src_len && mem_get_u8(src, pos) == 92) {
-                pos = pos + 1; # escape
+                pos = pos + 1;
             }
             pos = pos + 1;
             mem_set_u64(kinds, count * 8, TOK_CHAR_LIT());
@@ -198,48 +219,55 @@ fn lex_source(src: int, src_len: int, max_tokens: int): int {
             continue;
         }
 
-        # Double-character operators (==, !=, <=, >=, &&, ||)
+        # Double-character operators
         let next_c = 0;
         if (pos + 1 < src_len) {
             next_c = mem_get_u8(src, pos + 1);
         }
 
-        if (c == 61 && next_c == 61) { # '=='
+        if (c == 45 && next_c == 62) { # '->'
+            mem_set_u64(kinds, count * 8, TOK_ARROW());
+            mem_set_u64(poss, count * 8, pos);
+            mem_set_u64(lens, count * 8, 2);
+            mem_set_u64(lines, count * 8, line);
+            count = count + 1; pos = pos + 2; continue;
+        }
+        if (c == 61 && next_c == 61) {
             mem_set_u64(kinds, count * 8, TOK_EQ());
             mem_set_u64(poss, count * 8, pos);
             mem_set_u64(lens, count * 8, 2);
             mem_set_u64(lines, count * 8, line);
             count = count + 1; pos = pos + 2; continue;
         }
-        if (c == 33 && next_c == 61) { # '!='
+        if (c == 33 && next_c == 61) {
             mem_set_u64(kinds, count * 8, TOK_NEQ());
             mem_set_u64(poss, count * 8, pos);
             mem_set_u64(lens, count * 8, 2);
             mem_set_u64(lines, count * 8, line);
             count = count + 1; pos = pos + 2; continue;
         }
-        if (c == 60 && next_c == 61) { # '<='
+        if (c == 60 && next_c == 61) {
             mem_set_u64(kinds, count * 8, TOK_LTE());
             mem_set_u64(poss, count * 8, pos);
             mem_set_u64(lens, count * 8, 2);
             mem_set_u64(lines, count * 8, line);
             count = count + 1; pos = pos + 2; continue;
         }
-        if (c == 62 && next_c == 61) { # '>='
+        if (c == 62 && next_c == 61) {
             mem_set_u64(kinds, count * 8, TOK_GTE());
             mem_set_u64(poss, count * 8, pos);
             mem_set_u64(lens, count * 8, 2);
             mem_set_u64(lines, count * 8, line);
             count = count + 1; pos = pos + 2; continue;
         }
-        if (c == 38 && next_c == 38) { # '&&'
+        if (c == 38 && next_c == 38) {
             mem_set_u64(kinds, count * 8, TOK_AND());
             mem_set_u64(poss, count * 8, pos);
             mem_set_u64(lens, count * 8, 2);
             mem_set_u64(lines, count * 8, line);
             count = count + 1; pos = pos + 2; continue;
         }
-        if (c == 124 && next_c == 124) { # '||'
+        if (c == 124 && next_c == 124) {
             mem_set_u64(kinds, count * 8, TOK_OR());
             mem_set_u64(poss, count * 8, pos);
             mem_set_u64(lens, count * 8, 2);
@@ -281,11 +309,9 @@ fn lex_source(src: int, src_len: int, max_tokens: int): int {
             continue;
         }
 
-        # Unknown character - skip
         pos = pos + 1;
     }
 
-    # Append EOF token
     mem_set_u64(kinds, count * 8, TOK_EOF());
     mem_set_u64(poss, count * 8, pos);
     mem_set_u64(lens, count * 8, 0);

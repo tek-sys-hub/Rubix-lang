@@ -1,19 +1,21 @@
 # ==============================================================================
-# Rubix Bootstrap Compiler: Symbol Table & Scoping
+# Rubix Bootstrap Compiler: Symbol Table, Scoping, Function & Struct Tables
 # Written in 100% Pure Rubix (.ix)
-# Memory layout for SymbolTable heap object (9 QWORDs = 72 bytes):
-#   offset 0  (0x00): name_pos array pointer (int)
-#   offset 8  (0x08): name_len array pointer (int)
-#   offset 16 (0x10): offsets array pointer  (int)
-#   offset 24 (0x18): count                  (int)
-#   offset 32 (0x20): cur_stack_offset       (int)
-#   offset 40 (0x28): max_stack_offset       (int)
-#   offset 48 (0x30): scope_starts array     (int)
-#   offset 56 (0x38): scope_offsets array    (int)
-#   offset 64 (0x40): scope_depth            (int)
+#
+# SymbolTable layout (11 QWORDs = 88 bytes):
+#   +0:  name_pos array       (int)
+#   +8:  name_len array       (int)
+#   +16: offsets array        (int)
+#   +24: count                (int)
+#   +32: cur_stack_offset     (int)
+#   +40: max_stack_offset     (int)
+#   +48: scope_starts array   (int)
+#   +56: scope_offsets array  (int)
+#   +64: scope_depth          (int)
+#   +72: types array          (int)
+#   +80: struct_ids array     (int)
 # ==============================================================================
 
-# Substring comparison for symbol names
 fn sym_name_match(src1: int, pos1: int, len1: int, src2: int, pos2: int, len2: int): bool {
     if (len1 != len2) {
         return false;
@@ -31,30 +33,38 @@ fn sym_name_match(src1: int, pos1: int, len1: int, src2: int, pos2: int, len2: i
 }
 
 fn symtab_create(capacity: int): int {
-    let tab = alloc(72);
+    let tab = alloc(88);
     let np = alloc(capacity * 8);
     let nl = alloc(capacity * 8);
     let off = alloc(capacity * 8);
     let ss = alloc(64 * 8);
     let so = alloc(64 * 8);
+    let ty = alloc(capacity * 8);
+    let sid = alloc(capacity * 8);
 
     mem_set_u64(tab, 0, np);
     mem_set_u64(tab, 8, nl);
     mem_set_u64(tab, 16, off);
-    mem_set_u64(tab, 24, 0); # count = 0
-    mem_set_u64(tab, 32, 0); # cur_stack_offset = 0
-    mem_set_u64(tab, 40, 0); # max_stack_offset = 0
+    mem_set_u64(tab, 24, 0);
+    mem_set_u64(tab, 32, 0);
+    mem_set_u64(tab, 40, 0);
     mem_set_u64(tab, 48, ss);
     mem_set_u64(tab, 56, so);
-    mem_set_u64(tab, 64, 0); # scope_depth = 0
+    mem_set_u64(tab, 64, 0);
+    mem_set_u64(tab, 72, ty);
+    mem_set_u64(tab, 80, sid);
     return tab;
 }
 
 fn symtab_clear(tab: int) {
-    mem_set_u64(tab, 24, 0); # count = 0
-    mem_set_u64(tab, 32, 0); # cur_stack_offset = 0
-    mem_set_u64(tab, 40, 0); # max_stack_offset = 0
-    mem_set_u64(tab, 64, 0); # scope_depth = 0
+    mem_set_u64(tab, 24, 0);
+    mem_set_u64(tab, 32, 0);
+    mem_set_u64(tab, 40, 0);
+    mem_set_u64(tab, 64, 0);
+}
+
+fn symtab_get_max_offset(tab: int): int {
+    return mem_get_u64(tab, 40);
 }
 
 fn symtab_enter_scope(tab: int) {
@@ -84,8 +94,7 @@ fn symtab_exit_scope(tab: int) {
     }
 }
 
-# Add a symbol to the symbol table
-fn symtab_add(tab: int, src: int, pos: int, len: int): int {
+fn symtab_add_typed(tab: int, src: int, pos: int, len: int, vtype: int, struct_id: int): int {
     let cur_off = mem_get_u64(tab, 32);
     let new_offset = cur_off + 8;
     mem_set_u64(tab, 32, new_offset);
@@ -99,29 +108,203 @@ fn symtab_add(tab: int, src: int, pos: int, len: int): int {
     let np = mem_get_u64(tab, 0);
     let nl = mem_get_u64(tab, 8);
     let off = mem_get_u64(tab, 16);
+    let ty = mem_get_u64(tab, 72);
+    let sid = mem_get_u64(tab, 80);
 
     mem_set_u64(np, idx * 8, pos);
     mem_set_u64(nl, idx * 8, len);
     mem_set_u64(off, idx * 8, new_offset);
+    mem_set_u64(ty, idx * 8, vtype);
+    mem_set_u64(sid, idx * 8, struct_id);
     mem_set_u64(tab, 24, idx + 1);
 
     return new_offset;
 }
 
-# Lookup symbol in reverse scope order
-fn symtab_find(tab: int, src: int, pos: int, len: int): int {
+fn symtab_add(tab: int, src: int, pos: int, len: int): int {
+    return symtab_add_typed(tab, src, pos, len, 1, -1);
+}
+
+# Returns symbol index (0..count-1) or -1
+fn symtab_find_idx(tab: int, src: int, pos: int, len: int): int {
     let i = mem_get_u64(tab, 24);
     let np = mem_get_u64(tab, 0);
     let nl = mem_get_u64(tab, 8);
-    let off = mem_get_u64(tab, 16);
 
     while (i > 0) {
         i = i - 1;
         let p = mem_get_u64(np, i * 8);
         let l = mem_get_u64(nl, i * 8);
         if (sym_name_match(src, pos, len, src, p, l)) {
-            return mem_get_u64(off, i * 8);
+            return i;
         }
     }
-    return 0 - 1; # not found (-1)
+    return -1;
+}
+
+fn symtab_find(tab: int, src: int, pos: int, len: int): int {
+    let idx = symtab_find_idx(tab, src, pos, len);
+    if (idx == -1) {
+        return -1;
+    }
+    let off = mem_get_u64(tab, 16);
+    return mem_get_u64(off, idx * 8);
+}
+
+fn symtab_get_type(tab: int, idx: int): int {
+    let ty = mem_get_u64(tab, 72);
+    return mem_get_u64(ty, idx * 8);
+}
+
+fn symtab_get_struct_id(tab: int, idx: int): int {
+    let sid = mem_get_u64(tab, 80);
+    return mem_get_u64(sid, idx * 8);
+}
+
+# --- User Function Registry (tracks declared functions & return types) ---
+# Layout (32 bytes): +0 name_pos_arr, +8 name_len_arr, +16 ret_type_arr, +24 count
+
+fn fntab_create(cap: int): int {
+    let ft = alloc(32);
+    mem_set_u64(ft, 0, alloc(cap * 8));
+    mem_set_u64(ft, 8, alloc(cap * 8));
+    mem_set_u64(ft, 16, alloc(cap * 8));
+    mem_set_u64(ft, 24, 0);
+    return ft;
+}
+
+fn fntab_add(ft: int, pos: int, len: int, ret_type: int) {
+    let c = mem_get_u64(ft, 24);
+    mem_set_u64(mem_get_u64(ft, 0), c * 8, pos);
+    mem_set_u64(mem_get_u64(ft, 8), c * 8, len);
+    mem_set_u64(mem_get_u64(ft, 16), c * 8, ret_type);
+    mem_set_u64(ft, 24, c + 1);
+}
+
+fn fntab_find(ft: int, src: int, pos: int, len: int): int {
+    let c = mem_get_u64(ft, 24);
+    let np = mem_get_u64(ft, 0);
+    let nl = mem_get_u64(ft, 8);
+    let i = 0;
+    while (i < c) {
+        if (sym_name_match(src, pos, len, src, mem_get_u64(np, i * 8), mem_get_u64(nl, i * 8))) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn fntab_ret_type(ft: int, idx: int): int {
+    return mem_get_u64(mem_get_u64(ft, 16), idx * 8);
+}
+
+# --- Struct Registry (up to 64 structs, up to 16 fields per struct) ---
+# Layout (56 bytes):
+#   +0:  sname_pos (64*8)
+#   +8:  sname_len (64*8)
+#   +16: fcount    (64*8)
+#   +24: fname_pos (64*16*8)
+#   +32: fname_len (64*16*8)
+#   +40: ftype     (64*16*8)
+#   +48: count
+
+fn structtab_create(): int {
+    let st = alloc(56);
+    mem_set_u64(st, 0, alloc(64 * 8));
+    mem_set_u64(st, 8, alloc(64 * 8));
+    mem_set_u64(st, 16, alloc(64 * 8));
+    mem_set_u64(st, 24, alloc(1024 * 8));
+    mem_set_u64(st, 32, alloc(1024 * 8));
+    mem_set_u64(st, 40, alloc(1024 * 8));
+    mem_set_u64(st, 48, 0);
+    return st;
+}
+
+fn structtab_add(st: int, pos: int, len: int): int {
+    let c = mem_get_u64(st, 48);
+    mem_set_u64(mem_get_u64(st, 0), c * 8, pos);
+    mem_set_u64(mem_get_u64(st, 8), c * 8, len);
+    mem_set_u64(mem_get_u64(st, 16), c * 8, 0);
+    mem_set_u64(st, 48, c + 1);
+    return c;
+}
+
+fn structtab_add_field(st: int, sid: int, fpos: int, flen: int, ftype: int) {
+    let fc_arr = mem_get_u64(st, 16);
+    let fc = mem_get_u64(fc_arr, sid * 8);
+    let slot = sid * 16 + fc;
+    mem_set_u64(mem_get_u64(st, 24), slot * 8, fpos);
+    mem_set_u64(mem_get_u64(st, 32), slot * 8, flen);
+    mem_set_u64(mem_get_u64(st, 40), slot * 8, ftype);
+    mem_set_u64(fc_arr, sid * 8, fc + 1);
+}
+
+fn structtab_find(st: int, src: int, pos: int, len: int): int {
+    let c = mem_get_u64(st, 48);
+    let sp = mem_get_u64(st, 0);
+    let sl = mem_get_u64(st, 8);
+    let i = 0;
+    while (i < c) {
+        if (sym_name_match(src, pos, len, src, mem_get_u64(sp, i * 8), mem_get_u64(sl, i * 8))) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn structtab_field_count(st: int, sid: int): int {
+    return mem_get_u64(mem_get_u64(st, 16), sid * 8);
+}
+
+# Returns byte offset (field_idx * 8) or -1; searches sid first, or all structs if sid == -1
+fn structtab_field_offset(st: int, src: int, sid: int, fpos: int, flen: int): int {
+    let fp = mem_get_u64(st, 24);
+    let fl = mem_get_u64(st, 32);
+    if (sid >= 0) {
+        let fc = structtab_field_count(st, sid);
+        let j = 0;
+        while (j < fc) {
+            let slot = sid * 16 + j;
+            if (sym_name_match(src, fpos, flen, src, mem_get_u64(fp, slot * 8), mem_get_u64(fl, slot * 8))) {
+                return j * 8;
+            }
+            j = j + 1;
+        }
+        return -1;
+    }
+    let c = mem_get_u64(st, 48);
+    let s = 0;
+    while (s < c) {
+        let fc = structtab_field_count(st, s);
+        let j = 0;
+        while (j < fc) {
+            let slot = s * 16 + j;
+            if (sym_name_match(src, fpos, flen, src, mem_get_u64(fp, slot * 8), mem_get_u64(fl, slot * 8))) {
+                return j * 8;
+            }
+            j = j + 1;
+        }
+        s = s + 1;
+    }
+    return -1;
+}
+
+fn structtab_field_type(st: int, src: int, sid: int, fpos: int, flen: int): int {
+    let fp = mem_get_u64(st, 24);
+    let fl = mem_get_u64(st, 32);
+    let ft = mem_get_u64(st, 40);
+    if (sid >= 0) {
+        let fc = structtab_field_count(st, sid);
+        let j = 0;
+        while (j < fc) {
+            let slot = sid * 16 + j;
+            if (sym_name_match(src, fpos, flen, src, mem_get_u64(fp, slot * 8), mem_get_u64(fl, slot * 8))) {
+                return mem_get_u64(ft, slot * 8);
+            }
+            j = j + 1;
+        }
+    }
+    return 1;
 }

@@ -1,21 +1,26 @@
 # ==============================================================================
-# Rubix Bootstrap Compiler: Code Generator & Assembly Emitter
+# Rubix Bootstrap Compiler: Code Generator, Rodata & Runtime Appender
 # Written in 100% Pure Rubix (.ix)
-# Memory layout for CodeEmitter heap object (4 QWORDs = 32 bytes):
-#   offset 0  (0x00): out_buf           (int)
-#   offset 8  (0x08): out_len           (int)
-#   offset 16 (0x10): out_cap           (int)
-#   offset 24 (0x18): out_label_counter (int)
+#
+# CodeEmitter layout (4 QWORDs = 32 bytes):
+#   +0:  out_buf           (int)
+#   +8:  out_len           (int)
+#   +16: out_cap           (int)
+#   +24: out_label_counter (int)
 # ==============================================================================
 
 fn emitter_create(capacity: int): int {
     let em = alloc(32);
     let b = alloc(capacity);
     mem_set_u64(em, 0, b);
-    mem_set_u64(em, 8, 0); # out_len = 0
+    mem_set_u64(em, 8, 0);
     mem_set_u64(em, 16, capacity);
-    mem_set_u64(em, 24, 1); # out_label_counter = 1
+    mem_set_u64(em, 24, 0);
     return em;
+}
+
+fn emitter_reset(em: int) {
+    mem_set_u64(em, 8, 0);
 }
 
 fn emitter_get_buf(em: int): int {
@@ -26,7 +31,19 @@ fn emitter_get_len(em: int): int {
     return mem_get_u64(em, 8);
 }
 
-# Append raw bytes to emitter buffer
+fn emitter_next_id(em: int): int {
+    let id = mem_get_u64(em, 24) + 1;
+    mem_set_u64(em, 24, id);
+    return id;
+}
+
+fn emit_byte(em: int, byte_val: int) {
+    let b = mem_get_u64(em, 0);
+    let l = mem_get_u64(em, 8);
+    mem_set_u8(b, l, byte_val);
+    mem_set_u64(em, 8, l + 1);
+}
+
 fn emit_bytes(em: int, src: int, src_len: int) {
     let b = mem_get_u64(em, 0);
     let l = mem_get_u64(em, 8);
@@ -38,26 +55,18 @@ fn emit_bytes(em: int, src: int, src_len: int) {
     mem_set_u64(em, 8, l + src_len);
 }
 
-# Append null-terminated C-string to emitter buffer
 fn emit_str(em: int, s: int) {
     let length = str_len(s);
     emit_bytes(em, s, length);
 }
 
 fn emit_newline(em: int) {
-    let b = mem_get_u64(em, 0);
-    let l = mem_get_u64(em, 8);
-    mem_set_u8(b, l, 10); # '\n'
-    mem_set_u64(em, 8, l + 1);
+    emit_byte(em, 10);
 }
 
-# Convert integer to string and emit
 fn emit_int(em: int, val: int) {
     if (val == 0) {
-        let b = mem_get_u64(em, 0);
-        let l = mem_get_u64(em, 8);
-        mem_set_u8(b, l, 48); # '0'
-        mem_set_u64(em, 8, l + 1);
+        emit_byte(em, 48);
         return;
     }
 
@@ -65,10 +74,11 @@ fn emit_int(em: int, val: int) {
     let n = val;
     if (n < 0) {
         is_neg = true;
+        # Handle INT64_MIN safely or negate normal negatives
         n = 0 - n;
     }
 
-    let temp = alloc(32);
+    let temp = alloc(256);
     let count = 0;
     while (n > 0) {
         let rem = n % 10;
@@ -77,24 +87,93 @@ fn emit_int(em: int, val: int) {
         n = n / 10;
     }
 
-    let b = mem_get_u64(em, 0);
-    let l = mem_get_u64(em, 8);
     if (is_neg) {
-        mem_set_u8(b, l, 45); # '-'
-        l = l + 1;
+        emit_byte(em, 45);
     }
 
     let i = 0;
     while (i < count) {
-        mem_set_u8(b, l + i, temp[count - 1 - i]);
+        emit_byte(em, temp[count - 1 - i]);
         i = i + 1;
     }
-    mem_set_u64(em, 8, l + count);
-    free(temp, 32);
+    free(temp, 256);
 }
 
 fn emit_label(em: int, prefix: int, id: int) {
     emit_str(em, prefix);
     emit_int(em, id);
     emit_str(em, ":\n");
+}
+
+# Add escaped string literal to rodata emitter; stores decoded byte length in out_len_box[0]
+fn cg_rodata_add_str(rodata_em: int, src: int, pos: int, len: int, out_len_box: int): int {
+    let id = emitter_next_id(rodata_em);
+    emit_str(rodata_em, ".LC");
+    emit_int(rodata_em, id);
+    emit_str(rodata_em, ":\n    .byte ");
+
+    let i = 0;
+    let actual = 0;
+    while (i < len) {
+        let c = mem_get_u8(src, pos + i);
+        if (c == 92 && i + 1 < len) {
+            i = i + 1;
+            let esc = mem_get_u8(src, pos + i);
+            if (esc == 110) { c = 10; }      # \n
+            else if (esc == 116) { c = 9; }  # \t
+            else if (esc == 114) { c = 13; } # \r
+            else if (esc == 48) { c = 0; }   # \0
+            else if (esc == 92) { c = 92; }  # \\
+            else if (esc == 34) { c = 34; }  # \"
+            else { c = esc; }
+        }
+        emit_int(rodata_em, c);
+        emit_str(rodata_em, ", ");
+        actual = actual + 1;
+        i = i + 1;
+    }
+    emit_str(rodata_em, "0\n");
+    out_len_box[0] = actual;
+    return id;
+}
+
+fn cg_rodata_add_float(rodata_em: int, src: int, pos: int, len: int, is_neg: bool): int {
+    let id = emitter_next_id(rodata_em);
+    emit_str(rodata_em, ".LC");
+    emit_int(rodata_em, id);
+    if (is_neg) {
+        emit_str(rodata_em, ":\n    .double -");
+    } else {
+        emit_str(rodata_em, ":\n    .double ");
+    }
+    emit_bytes(rodata_em, src + pos, len);
+    emit_newline(rodata_em);
+    return id;
+}
+
+fn cg_append_rodata_and_runtime(out_em: int, rodata_em: int) {
+    let rlen = emitter_get_len(rodata_em);
+    if (rlen > 0) {
+        emit_str(out_em, "\n.section .rodata\n");
+        emit_bytes(out_em, emitter_get_buf(rodata_em), rlen);
+    }
+
+    emit_str(out_em, "\n.section .text\n");
+    let rt_fd = file_open("lib/runtime.s", 0, 0);
+    if (rt_fd >= 0) {
+        let rt_cap = 262144;
+        let rt_buf = alloc(rt_cap);
+        let rt_read = file_read(rt_fd, rt_buf, rt_cap - 1);
+        file_close(rt_fd);
+        if (rt_read > 0) {
+            emit_bytes(out_em, rt_buf, rt_read);
+            emit_newline(out_em);
+        }
+        free(rt_buf, rt_cap);
+    } else {
+        # Minimal standalone fallback if invoked outside repo root without lib/runtime.s
+        emit_str(out_em, "__rubix_div_zero_error:\n__rubix_overflow_error:\n__rubix_bounds_error:\n    mov rax, 60\n    mov rdi, 1\n    syscall\n");
+        emit_str(out_em, "__rubix_sys_exit:\n    mov rax, 60\n    syscall\n");
+        emit_str(out_em, ".data\nrubix_host_os: .quad 1\n.bss\n__rubix_argc: .quad 0\n__rubix_argv: .quad 0\n");
+    }
 }

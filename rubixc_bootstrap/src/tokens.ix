@@ -1,5 +1,5 @@
 # ==============================================================================
-# Rubix Bootstrap Compiler: Token Constants
+# Rubix Bootstrap Compiler: Token & Type Constants
 # ==============================================================================
 
 # Special / Literals
@@ -55,3 +55,13 @@ fn TOK_OR(): int { return 51; }
 fn TOK_NOT(): int { return 52; }
 fn TOK_COLON(): int { return 53; }
 fn TOK_DOT(): int { return 57; }
+fn TOK_ARROW(): int { return 59; }
+
+# Rubix Expression / Variable Types
+fn TYPE_UNKNOWN(): int { return 0; }
+fn TYPE_INT(): int { return 1; }
+fn TYPE_FLOAT(): int { return 2; }
+fn TYPE_BOOL(): int { return 3; }
+fn TYPE_CHAR(): int { return 4; }
+fn TYPE_PTR(): int { return 5; }
+fn TYPE_STRUCT(): int { return 6; }

@@ -1,0 +1,16 @@
+# ============================================================================
+# 20_bounds_check.ix — Length-Prefixed Array & Runtime Bounds Verification
+# Verifies valid in-bounds reads/writes and deterministic out-of-bounds trap.
+# ============================================================================
+
+fn main(): int {
+    let arr = [100, 200, 300, 400];
+    arr[3] = 444;
+    print(arr[0]);
+    print(arr[3]);
+
+    # Deliberately access past the 4-element capacity to trigger bounds guard
+    let bad: int = arr[4];
+    print(bad);
+    return 0;
+}

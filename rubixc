@@ -4,11 +4,11 @@ set -e
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPILER="$DIR/rubix_compiler"
 
-# Ensure compiler is built and up to date with assembly source files
+# Rebuild Stage 0 compiler from assembly only if missing or assembly sources were modified
 REBUILD=0
 if [ ! -f "$COMPILER" ]; then
     REBUILD=1
-else
+elif command -v as >/dev/null 2>&1 && command -v ld >/dev/null 2>&1; then
     for src in "$DIR"/src/*.s "$DIR"/lib/*.s; do
         if [ -f "$src" ] && [ "$src" -nt "$COMPILER" ]; then
             REBUILD=1
@@ -18,24 +18,38 @@ else
 fi
 
 if [ "$REBUILD" -eq 1 ]; then
-    echo "[Rubix] Compiler sources modified. Rebuilding compiler from assembly..."
+    echo "[Rubix] Building rubix_compiler from pure x86-64 assembly..."
     as "$DIR/src/main.s" -o "$DIR/rubix_compiler.o"
     ld "$DIR/rubix_compiler.o" -o "$COMPILER"
     rm -f "$DIR/rubix_compiler.o"
 fi
 
 RUN_IMMEDIATELY=0
+COMPILE_ONLY=0
+EMIT_ASM=0
 DEBUG_MODE=0
+TARGET="linux"
 OUTPUT_NAME=""
+INPUTS=()
+PROG_ARGS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --)
+            shift
+            PROG_ARGS=("$@")
+            break
+            ;;
         -r|--run)
             RUN_IMMEDIATELY=1
             shift
             ;;
         -c)
-            echo "[Rubix] Note: -c (compile to object) not needed - built-in linker produces executable directly"
+            COMPILE_ONLY=1
+            shift
+            ;;
+        -S)
+            EMIT_ASM=1
             shift
             ;;
         -g|--debug)
@@ -55,56 +69,123 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         -h|--help)
-            echo "Rubix (.ix) Universal Native Compiler Driver"
-            echo "Usage: ./rubixc [options] <source.ix> [-o output]"
+            echo "Rubix (.ix) Self-Contained Native Compiler Driver"
+            echo "Usage: ./rubixc [options] <source.ix | asm.s | object.o ...> [-o output] [-- args...]"
             echo ""
             echo "Options:"
             echo "  -r, --run          Compile and immediately execute the binary"
-            echo "  -c                 Compile only (no-op, built-in linker always produces executable)"
-            echo "  -g, --debug        Generate debug info (not yet implemented)"
-            echo "  -o <name>          Specify output binary name"
+            echo "  -c                 Compile to ELF64 relocatable object (.o) only, do not link"
+            echo "  -S                 Emit x86-64 Intel assembly (.s) only"
+            echo "  -g, --debug        Include source location metadata"
+            echo "  -t, --target <os>  Target platform: linux (default), windows, or macos"
+            echo "  -o <name>          Specify output binary/object/assembly path"
             echo "  -h, --help         Display this help message"
-            echo ""
-            echo "Note: Built-in assembler and ELF64 linker replace external as/ld."
             exit 0
             ;;
-        *.ix)
-            SOURCE_FILE="$1"
+        *.ix|*.s|*.o)
+            INPUTS+=("$1")
             shift
             ;;
         *)
             if [ -z "$OUTPUT_NAME" ]; then
                 OUTPUT_NAME="$1"
+            else
+                PROG_ARGS+=("$1")
             fi
             shift
             ;;
     esac
 done
 
-if [ -z "$SOURCE_FILE" ]; then
-    echo "Usage: ./rubixc [options] <source.ix> [-o output]"
+if [ ${#INPUTS[@]} -eq 0 ]; then
+    echo "Usage: ./rubixc [options] <source.ix | asm.s | object.o ...> [-o output]"
     echo "Try './rubixc --help' for all options."
     exit 1
 fi
 
-# Step 1: Compile .ix source to native ELF64 executable (built-in assembler + linker)
-BASE="$(basename "$SOURCE_FILE" .ix)"
-OUT_BIN="${OUTPUT_NAME:-$BASE}"
+COMPILER_FLAGS=()
+if [ "$DEBUG_MODE" -eq 1 ]; then
+    COMPILER_FLAGS+=("-g")
+fi
 
-"$COMPILER" "$SOURCE_FILE" "$OUT_BIN"
-chmod +x "$OUT_BIN"
+# Step 1: Handle -c (relocatable ELF64 .o emission via built-in assembler)
+if [ "$COMPILE_ONLY" -eq 1 ]; then
+    if [ ${#INPUTS[@]} -gt 1 ] && [ -z "$OUTPUT_NAME" ]; then
+        for inp in "${INPUTS[@]}"; do
+            base="$(basename "$inp")"
+            base="${base%.*}"
+            obj_out="${base}.o"
+            "$COMPILER" -c "${COMPILER_FLAGS[@]}" "$inp" -o "$obj_out"
+            echo "[Rubix] Compiled object: $obj_out"
+        done
+    else
+        FIRST_INP="${INPUTS[0]}"
+        DEFAULT_OBJ="$(basename "$FIRST_INP")"
+        DEFAULT_OBJ="${DEFAULT_OBJ%.*}.o"
+        OUT_OBJ="${OUTPUT_NAME:-$DEFAULT_OBJ}"
+        "$COMPILER" -c "${COMPILER_FLAGS[@]}" "${INPUTS[@]}" -o "$OUT_OBJ"
+        echo "[Rubix] Compiled object: $OUT_OBJ"
+    fi
+    exit 0
+fi
 
-echo "[Rubix] Successfully generated native ELF64 executable: $OUT_BIN"
+# Step 2: Determine output path
+FIRST_INP="${INPUTS[0]}"
+DEFAULT_BASE="$(basename "$FIRST_INP")"
+DEFAULT_BASE="${DEFAULT_BASE%.*}"
+OUT_BIN="${OUTPUT_NAME:-$DEFAULT_BASE}"
 
-# Step 2: Run immediately if requested
+if [ "$EMIT_ASM" -eq 1 ] || [[ "$OUT_BIN" == *.s ]]; then
+    case "$OUT_BIN" in
+        *.s) ;;
+        *) OUT_BIN="${OUT_BIN}.s" ;;
+    esac
+    "$COMPILER" -S "${COMPILER_FLAGS[@]}" "${INPUTS[@]}" -o "$OUT_BIN"
+    echo "[Rubix] Emitted assembly: $OUT_BIN"
+    exit 0
+fi
+
+# Step 3: Native binary compilation & linking (Zero external as/ld required)
+if [ "$TARGET" = "windows" ] || [ "$TARGET" = "win" ] || [ "$TARGET" = "win64" ]; then
+    case "$OUT_BIN" in
+        *.exe) ;;
+        *) OUT_BIN="${OUT_BIN}.exe" ;;
+    esac
+    "$COMPILER" "${COMPILER_FLAGS[@]}" -t windows "${INPUTS[@]}" -o "$OUT_BIN"
+    echo "[Rubix] Successfully generated Windows PE64 executable: $OUT_BIN"
+elif [ "$TARGET" = "macos" ] || [ "$TARGET" = "darwin" ]; then
+    "$COMPILER" "${COMPILER_FLAGS[@]}" -t macos "${INPUTS[@]}" -o "$OUT_BIN"
+    echo "[Rubix] Successfully generated macOS Mach-O64 executable: $OUT_BIN"
+else
+    "$COMPILER" "${COMPILER_FLAGS[@]}" -t linux "${INPUTS[@]}" -o "$OUT_BIN"
+    echo "[Rubix] Successfully generated native ELF64 executable: $OUT_BIN"
+fi
+
+# Step 4: Run immediately if requested
 if [ "$RUN_IMMEDIATELY" -eq 1 ]; then
-    echo "[Rubix] Running ./$OUT_BIN :"
-    echo "----------------------------------------"
-    set +e
-    "./$OUT_BIN"
-    EXIT_CODE=$?
-    set -e
-    echo "----------------------------------------"
-    echo "[Rubix] Exited with status: $EXIT_CODE"
-    exit $EXIT_CODE
+    case "$OUT_BIN" in
+        /*|./*|../*) EXEC_BIN="$OUT_BIN" ;;
+        *) EXEC_BIN="./$OUT_BIN" ;;
+    esac
+
+    if [ "$TARGET" = "windows" ] || [ "$TARGET" = "win" ] || [ "$TARGET" = "win64" ]; then
+        if command -v wine >/dev/null 2>&1; then
+            echo "[Rubix] Running via Wine: wine $EXEC_BIN"
+            wine "$EXEC_BIN" "${PROG_ARGS[@]}"
+        else
+            echo "[Rubix] Target is Windows PE binary: $OUT_BIN (run on Windows or install Wine to run locally)"
+        fi
+    elif [ "$TARGET" = "macos" ] || [ "$TARGET" = "darwin" ]; then
+        echo "[Rubix] Target is macOS Mach-O64 binary: $OUT_BIN (run on macOS x86_64 or Rosetta 2)"
+    else
+        echo "[Rubix] Running $EXEC_BIN :"
+        echo "----------------------------------------"
+        set +e
+        "$EXEC_BIN" "${PROG_ARGS[@]}"
+        EXIT_CODE=$?
+        set -e
+        echo "----------------------------------------"
+        echo "[Rubix] Exited with status: $EXIT_CODE"
+        exit $EXIT_CODE
+    fi
 fi

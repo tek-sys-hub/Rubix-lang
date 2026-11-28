@@ -1,39 +1,64 @@
 # ==============================================================================
-# Rubix Bootstrap Compiler: Parser & Code Generator
+# Rubix Bootstrap Compiler: Full Recursive-Descent Parser & Code Generator
 # Written in 100% Pure Rubix (.ix)
-# Memory layout for ParserState heap object (11 QWORDs = 88 bytes):
-#   offset 0  (0x00): p_src         (int)
-#   offset 8  (0x08): p_src_len     (int)
-#   offset 16 (0x10): p_tokens_kind (int)
-#   offset 24 (0x18): p_tokens_pos  (int)
-#   offset 32 (0x20): p_tokens_len  (int)
-#   offset 40 (0x28): p_tokens_line (int)
-#   offset 48 (0x30): p_tok_count   (int)
-#   offset 56 (0x38): p_cur_tok     (int)
-#   offset 64 (0x40): p_symtab      (int heap ptr)
-#   offset 72 (0x48): p_em          (int heap ptr)
-#   offset 80 (0x50): p_label_ctr   (int)
+#
+# ParserState layout (20 QWORDs = 160 bytes):
+#   +0:   p_src             (int)
+#   +8:   p_src_len         (int)
+#   +16:  p_tokens_kind     (int)
+#   +24:  p_tokens_pos      (int)
+#   +32:  p_tokens_len      (int)
+#   +40:  p_tokens_line     (int)
+#   +48:  p_tok_count       (int)
+#   +56:  p_cur_tok         (int)
+#   +64:  p_symtab          (int)
+#   +72:  p_em              (int - active emitter: out_em or fn_em)
+#   +80:  p_label_ctr       (int)
+#   +88:  p_out_em          (int - top-level emitter)
+#   +96:  p_fn_em           (int - per-function body emitter)
+#   +104: p_rodata_em       (int - .rodata emitter)
+#   +112: p_fntab           (int)
+#   +120: p_structtab       (int)
+#   +128: p_cur_expr_type   (int)
+#   +136: p_break_stack     (int)
+#   +144: p_cont_stack      (int)
+#   +152: p_loop_depth      (int)
 # ==============================================================================
 
 import "rubixc_bootstrap/src/tokens.ix";
 import "rubixc_bootstrap/src/symtab.ix";
 import "rubixc_bootstrap/src/codegen.ix";
 
-fn parser_create(src: int, src_len: int, res: int, em: int): int {
-    let p = alloc(88);
-    let tab = symtab_create(256);
+fn parser_create(src: int, src_len: int, res: int, out_em: int): int {
+    let p = alloc(160);
+    let tab = symtab_create(1024);
+    let fn_em = emitter_create(2097152);
+    let ro_em = emitter_create(524288);
+    let ft = fntab_create(1024);
+    let st = structtab_create();
+    let brk = alloc(64 * 8);
+    let cnt = alloc(64 * 8);
 
     mem_set_u64(p, 0, src);
     mem_set_u64(p, 8, src_len);
-    mem_set_u64(p, 16, mem_get_u64(res, 0));  # tokens_kind
-    mem_set_u64(p, 24, mem_get_u64(res, 8));  # tokens_pos
-    mem_set_u64(p, 32, mem_get_u64(res, 16)); # tokens_len
-    mem_set_u64(p, 40, mem_get_u64(res, 24)); # tokens_line
-    mem_set_u64(p, 48, mem_get_u64(res, 32)); # count
-    mem_set_u64(p, 56, 0);                    # cur_tok = 0
+    mem_set_u64(p, 16, mem_get_u64(res, 0));
+    mem_set_u64(p, 24, mem_get_u64(res, 8));
+    mem_set_u64(p, 32, mem_get_u64(res, 16));
+    mem_set_u64(p, 40, mem_get_u64(res, 24));
+    mem_set_u64(p, 48, mem_get_u64(res, 32));
+    mem_set_u64(p, 56, 0);
     mem_set_u64(p, 64, tab);
-    mem_set_u64(p, 72, em);
-    mem_set_u64(p, 80, 1);                    # label_ctr = 1
+    mem_set_u64(p, 72, out_em);
+    mem_set_u64(p, 80, 0);
+    mem_set_u64(p, 88, out_em);
+    mem_set_u64(p, 96, fn_em);
+    mem_set_u64(p, 104, ro_em);
+    mem_set_u64(p, 112, ft);
+    mem_set_u64(p, 120, st);
+    mem_set_u64(p, 128, TYPE_INT());
+    mem_set_u64(p, 136, brk);
+    mem_set_u64(p, 144, cnt);
+    mem_set_u64(p, 152, 0);
     return p;
 }
 
@@ -43,20 +68,26 @@ fn cur_kind(p: int): int {
     if (cur >= total) {
         return TOK_EOF();
     }
-    let k_arr = mem_get_u64(p, 16);
-    return mem_get_u64(k_arr, cur * 8);
+    return mem_get_u64(mem_get_u64(p, 16), cur * 8);
+}
+
+fn peek_kind(p: int, delta: int): int {
+    let idx = mem_get_u64(p, 56) + delta;
+    let total = mem_get_u64(p, 48);
+    if (idx >= total) {
+        return TOK_EOF();
+    }
+    return mem_get_u64(mem_get_u64(p, 16), idx * 8);
 }
 
 fn cur_pos(p: int): int {
     let cur = mem_get_u64(p, 56);
-    let ps_arr = mem_get_u64(p, 24);
-    return mem_get_u64(ps_arr, cur * 8);
+    return mem_get_u64(mem_get_u64(p, 24), cur * 8);
 }
 
 fn cur_len(p: int): int {
     let cur = mem_get_u64(p, 56);
-    let ls_arr = mem_get_u64(p, 32);
-    return mem_get_u64(ls_arr, cur * 8);
+    return mem_get_u64(mem_get_u64(p, 32), cur * 8);
 }
 
 fn advance(p: int) {
@@ -64,8 +95,49 @@ fn advance(p: int) {
     mem_set_u64(p, 56, cur + 1);
 }
 
-# Forward parse integer literal from source bytes
+fn next_label(p: int): int {
+    let c = mem_get_u64(p, 80) + 1;
+    mem_set_u64(p, 80, c);
+    return c;
+}
+
+fn set_expr_type(p: int, t: int) {
+    mem_set_u64(p, 128, t);
+}
+
+fn get_expr_type(p: int): int {
+    return mem_get_u64(p, 128);
+}
+
+fn ident_eq(src: int, pos: int, len: int, lit: int, lit_len: int): bool {
+    if (len != lit_len) {
+        return false;
+    }
+    let i = 0;
+    while (i < len) {
+        if (mem_get_u8(src, pos + i) != mem_get_u8(lit, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
 fn parse_int_val(src: int, pos: int, len: int): int {
+    if (len > 2 && mem_get_u8(src, pos) == 48 && (mem_get_u8(src, pos + 1) == 120 || mem_get_u8(src, pos + 1) == 88)) {
+        let hval = 0;
+        let j = 2;
+        while (j < len) {
+            let hc = mem_get_u8(src, pos + j);
+            let hd = 0;
+            if (hc >= 48 && hc <= 57) { hd = hc - 48; }
+            else if (hc >= 65 && hc <= 70) { hd = hc - 55; }
+            else if (hc >= 97 && hc <= 102) { hd = hc - 87; }
+            hval = hval * 16 + hd;
+            j = j + 1;
+        }
+        return hval;
+    }
     let val = 0;
     let i = 0;
     while (i < len) {
@@ -76,36 +148,197 @@ fn parse_int_val(src: int, pos: int, len: int): int {
     return val;
 }
 
-# --- Expression Parsing (Precedence Climbing) ---
+fn parse_char_val(src: int, pos: int, len: int): int {
+    let c = mem_get_u8(src, pos);
+    if (c == 92 && len >= 2) {
+        let esc = mem_get_u8(src, pos + 1);
+        if (esc == 110) { return 10; }
+        if (esc == 116) { return 9; }
+        if (esc == 114) { return 13; }
+        if (esc == 48) { return 0; }
+        return esc;
+    }
+    return c;
+}
+
+fn emit_param_reg_name(em: int, idx: int) {
+    if (idx == 0) { emit_str(em, "rdi"); }
+    else if (idx == 1) { emit_str(em, "rsi"); }
+    else if (idx == 2) { emit_str(em, "rdx"); }
+    else if (idx == 3) { emit_str(em, "rcx"); }
+    else if (idx == 4) { emit_str(em, "r8"); }
+    else if (idx == 5) { emit_str(em, "r9"); }
+}
+
+fn parse_type_spec(p: int, out_struct_box: int): int {
+    out_struct_box[0] = -1;
+    let k = cur_kind(p);
+    if (k == TOK_INT_KW()) { advance(p); return TYPE_INT(); }
+    if (k == TOK_FLOAT_KW()) { advance(p); return TYPE_FLOAT(); }
+    if (k == TOK_BOOL_KW()) { advance(p); return TYPE_BOOL(); }
+    if (k == TOK_CHAR_KW()) { advance(p); return TYPE_CHAR(); }
+    if (k == TOK_IDENT()) {
+        let st = mem_get_u64(p, 120);
+        let src = mem_get_u64(p, 0);
+        let sid = structtab_find(st, src, cur_pos(p), cur_len(p));
+        advance(p);
+        if (sid >= 0) {
+            out_struct_box[0] = sid;
+            return TYPE_STRUCT();
+        }
+        return TYPE_INT();
+    }
+    return TYPE_UNKNOWN();
+}
+
+# --- Pre-passes: Collect Structs & User Function Signatures ---
+
+fn collect_declarations(p: int) {
+    let saved = mem_get_u64(p, 56);
+    let src = mem_get_u64(p, 0);
+    let ft = mem_get_u64(p, 112);
+    let st = mem_get_u64(p, 120);
+    let dummy_box = alloc(8);
+
+    # Pass A: Structs first (so function return/field types can reference structs)
+    mem_set_u64(p, 56, 0);
+    while (cur_kind(p) != TOK_EOF()) {
+        if (cur_kind(p) == TOK_STRUCT()) {
+            advance(p);
+            if (cur_kind(p) == TOK_IDENT()) {
+                let sid = structtab_add(st, cur_pos(p), cur_len(p));
+                advance(p);
+                if (cur_kind(p) == TOK_LBRACE()) {
+                    advance(p);
+                    while (cur_kind(p) != TOK_RBRACE() && cur_kind(p) != TOK_EOF()) {
+                        if (cur_kind(p) == TOK_IDENT()) {
+                            let fpos = cur_pos(p);
+                            let flen = cur_len(p);
+                            advance(p);
+                            let ftype = TYPE_INT();
+                            if (cur_kind(p) == TOK_COLON()) {
+                                advance(p);
+                                ftype = parse_type_spec(p, dummy_box);
+                            }
+                            structtab_add_field(st, sid, fpos, flen, ftype);
+                        } else {
+                            advance(p);
+                        }
+                        if (cur_kind(p) == TOK_COMMA() || cur_kind(p) == TOK_SEMICOLON()) {
+                            advance(p);
+                        }
+                    }
+                    if (cur_kind(p) == TOK_RBRACE()) { advance(p); }
+                }
+            }
+        } else {
+            advance(p);
+        }
+    }
+
+    # Pass B: Top-level functions
+    mem_set_u64(p, 56, 0);
+    let brace_depth = 0;
+    while (cur_kind(p) != TOK_EOF()) {
+        let k = cur_kind(p);
+        if (k == TOK_LBRACE()) {
+            brace_depth = brace_depth + 1;
+            advance(p);
+        } else if (k == TOK_RBRACE()) {
+            if (brace_depth > 0) { brace_depth = brace_depth - 1; }
+            advance(p);
+        } else if (brace_depth == 0 && k == TOK_FN()) {
+            advance(p);
+            if (cur_kind(p) == TOK_IDENT()) {
+                let fn_pos = cur_pos(p);
+                let fn_len = cur_len(p);
+                advance(p);
+                if (cur_kind(p) == TOK_LPAREN()) {
+                    while (cur_kind(p) != TOK_RPAREN() && cur_kind(p) != TOK_EOF()) {
+                        advance(p);
+                    }
+                    if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
+                }
+                let rtype = TYPE_INT();
+                if (cur_kind(p) == TOK_COLON() || cur_kind(p) == TOK_ARROW()) {
+                    advance(p);
+                    rtype = parse_type_spec(p, dummy_box);
+                }
+                fntab_add(ft, fn_pos, fn_len, rtype);
+            }
+        } else {
+            advance(p);
+        }
+    }
+
+    free(dummy_box, 8);
+    mem_set_u64(p, 56, saved);
+}
+
+# --- Expression Parsing ---
 
 fn parse_primary(p: int) {
     let kind = cur_kind(p);
     let em = mem_get_u64(p, 72);
     let src = mem_get_u64(p, 0);
+    let ro_em = mem_get_u64(p, 104);
 
-    # Number literal
     if (kind == TOK_INT()) {
         let val = parse_int_val(src, cur_pos(p), cur_len(p));
         emit_str(em, "    mov rax, ");
         emit_int(em, val);
         emit_newline(em);
+        set_expr_type(p, TYPE_INT());
         advance(p);
         return;
     }
 
-    # Boolean literals
+    if (kind == TOK_FLOAT()) {
+        let lid = cg_rodata_add_float(ro_em, src, cur_pos(p), cur_len(p), false);
+        emit_str(em, "    mov rax, QWORD PTR [.LC");
+        emit_int(em, lid);
+        emit_str(em, "]\n");
+        set_expr_type(p, TYPE_FLOAT());
+        advance(p);
+        return;
+    }
+
     if (kind == TOK_TRUE()) {
         emit_str(em, "    mov rax, 1\n");
-        advance(p);
-        return;
-    }
-    if (kind == TOK_FALSE()) {
-        emit_str(em, "    mov rax, 0\n");
+        set_expr_type(p, TYPE_BOOL());
         advance(p);
         return;
     }
 
-    # Parenthesized expression: '(' expr ')'
+    if (kind == TOK_FALSE()) {
+        emit_str(em, "    mov rax, 0\n");
+        set_expr_type(p, TYPE_BOOL());
+        advance(p);
+        return;
+    }
+
+    if (kind == TOK_CHAR_LIT()) {
+        let cv = parse_char_val(src, cur_pos(p), cur_len(p));
+        emit_str(em, "    mov rax, ");
+        emit_int(em, cv);
+        emit_newline(em);
+        set_expr_type(p, TYPE_CHAR());
+        advance(p);
+        return;
+    }
+
+    if (kind == TOK_STR()) {
+        let len_box = alloc(8);
+        let lid = cg_rodata_add_str(ro_em, src, cur_pos(p), cur_len(p), len_box);
+        free(len_box, 8);
+        emit_str(em, "    lea rax, [.LC");
+        emit_int(em, lid);
+        emit_str(em, "]\n");
+        set_expr_type(p, TYPE_PTR());
+        advance(p);
+        return;
+    }
+
     if (kind == TOK_LPAREN()) {
         advance(p);
         parse_expr(p);
@@ -115,34 +348,269 @@ fn parse_primary(p: int) {
         return;
     }
 
-    # Identifier: function call or variable lookup
+    # Array literal: [e1, e2, ...]
+    if (kind == TOK_LBRACKET()) {
+        advance(p);
+        if (cur_kind(p) == TOK_RBRACKET()) {
+            advance(p);
+            emit_str(em, "    mov rdi, 0\n    call __rubix_alloc\n");
+            set_expr_type(p, TYPE_PTR());
+            return;
+        }
+        let n_elems = 0;
+        while (cur_kind(p) != TOK_RBRACKET() && cur_kind(p) != TOK_EOF()) {
+            parse_expr(p);
+            emit_str(em, "    push rax\n");
+            n_elems = n_elems + 1;
+            if (cur_kind(p) == TOK_COMMA()) {
+                advance(p);
+            } else {
+                break;
+            }
+        }
+        if (cur_kind(p) == TOK_RBRACKET()) {
+            advance(p);
+        }
+        emit_str(em, "    mov rdi, ");
+        emit_int(em, n_elems * 8);
+        emit_str(em, "\n    call __rubix_alloc\n    mov rbx, rax\n");
+        let idx = n_elems;
+        while (idx > 0) {
+            idx = idx - 1;
+            emit_str(em, "    pop rdx\n    mov QWORD PTR [rbx + ");
+            emit_int(em, idx * 8);
+            emit_str(em, "], rdx\n");
+        }
+        emit_str(em, "    mov rax, rbx\n");
+        set_expr_type(p, TYPE_PTR());
+        return;
+    }
+
     if (kind == TOK_IDENT()) {
         let id_pos = cur_pos(p);
         let id_len = cur_len(p);
-        advance(p);
+        let next_k = peek_kind(p, 1);
 
-        # Check if function call: ident '(' ... ')'
-        if (cur_kind(p) == TOK_LPAREN()) {
-            advance(p); # skip '('
-            while (cur_kind(p) != TOK_RPAREN() && cur_kind(p) != TOK_EOF()) {
-                advance(p);
+        # 1. Function / Built-in Call: ident '(' ... ')'
+        if (next_k == TOK_LPAREN()) {
+            advance(p);
+            advance(p);
+            let ft = mem_get_u64(p, 112);
+            let fn_idx = fntab_find(ft, src, id_pos, id_len);
+
+            if (fn_idx == -1) {
+                if (ident_eq(src, id_pos, id_len, "print", 5)) {
+                    parse_expr(p);
+                    if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
+                    if (get_expr_type(p) == TYPE_FLOAT()) {
+                        emit_str(em, "    mov rdi, rax\n    movq xmm0, rax\n    call __rubix_print_float\n    xor rax, rax\n");
+                    } else {
+                        emit_str(em, "    mov rdi, rax\n    call __rubix_print_int\n    xor rax, rax\n");
+                    }
+                    set_expr_type(p, TYPE_INT());
+                    return;
+                }
+                if (ident_eq(src, id_pos, id_len, "print_str", 9)) {
+                    if (cur_kind(p) == TOK_STR()) {
+                        let lbox = alloc(8);
+                        let slid = cg_rodata_add_str(ro_em, src, cur_pos(p), cur_len(p), lbox);
+                        let slen = lbox[0];
+                        free(lbox, 8);
+                        advance(p);
+                        if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
+                        emit_str(em, "    lea rdi, [.LC");
+                        emit_int(em, slid);
+                        emit_str(em, "]\n    mov rsi, ");
+                        emit_int(em, slen);
+                        emit_str(em, "\n    call __rubix_print_str\n    xor rax, rax\n");
+                    } else {
+                        parse_expr(p);
+                        if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
+                        emit_str(em, "    mov rdi, rax\n    call puts\n    xor rax, rax\n");
+                    }
+                    set_expr_type(p, TYPE_INT());
+                    return;
+                }
+                if (ident_eq(src, id_pos, id_len, "print_char", 10)) {
+                    parse_expr(p);
+                    if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
+                    emit_str(em, "    mov rdi, rax\n    call __rubix_print_char\n    xor rax, rax\n");
+                    set_expr_type(p, TYPE_INT());
+                    return;
+                }
+                if (ident_eq(src, id_pos, id_len, "print_float", 11)) {
+                    parse_expr(p);
+                    if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
+                    emit_str(em, "    mov rdi, rax\n    movq xmm0, rax\n    call __rubix_print_float\n    xor rax, rax\n");
+                    set_expr_type(p, TYPE_INT());
+                    return;
+                }
+                if (ident_eq(src, id_pos, id_len, "alloc", 5)) {
+                    parse_expr(p);
+                    if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
+                    emit_str(em, "    mov rdi, rax\n    call __rubix_alloc\n");
+                    set_expr_type(p, TYPE_PTR());
+                    return;
+                }
+                if (ident_eq(src, id_pos, id_len, "free", 4)) {
+                    parse_expr(p);
+                    emit_str(em, "    push rax\n");
+                    if (cur_kind(p) == TOK_COMMA()) { advance(p); }
+                    parse_expr(p);
+                    if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
+                    emit_str(em, "    pop rdi\n    mov rsi, rax\n    call __rubix_free\n    xor rax, rax\n");
+                    set_expr_type(p, TYPE_INT());
+                    return;
+                }
             }
-            if (cur_kind(p) == TOK_RPAREN()) {
-                advance(p);
+
+            # General user or runtime function call (0..64 args)
+            let argc_n = 0;
+            if (cur_kind(p) != TOK_RPAREN()) {
+                while (cur_kind(p) != TOK_RPAREN() && cur_kind(p) != TOK_EOF()) {
+                    parse_expr(p);
+                    emit_str(em, "    push rax\n");
+                    argc_n = argc_n + 1;
+                    if (cur_kind(p) == TOK_COMMA()) {
+                        advance(p);
+                    } else {
+                        break;
+                    }
+                }
             }
+            if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
+
+            if (argc_n <= 6) {
+                let ai = argc_n;
+                while (ai > 0) {
+                    ai = ai - 1;
+                    emit_str(em, "    pop ");
+                    emit_param_reg_name(em, ai);
+                    emit_newline(em);
+                }
+            } else {
+                let ri = 0;
+                while (ri < 6) {
+                    emit_str(em, "    mov ");
+                    emit_param_reg_name(em, ri);
+                    emit_str(em, ", QWORD PTR [rsp + ");
+                    emit_int(em, (argc_n - 1 - ri) * 8);
+                    emit_str(em, "]\n");
+                    ri = ri + 1;
+                }
+                let k_extra = argc_n - 6;
+                let si = 0;
+                while (si < k_extra / 2) {
+                    emit_str(em, "    mov rax, QWORD PTR [rsp + ");
+                    emit_int(em, si * 8);
+                    emit_str(em, "]\n    mov r10, QWORD PTR [rsp + ");
+                    emit_int(em, (k_extra - 1 - si) * 8);
+                    emit_str(em, "]\n    mov QWORD PTR [rsp + ");
+                    emit_int(em, si * 8);
+                    emit_str(em, "], r10\n    mov QWORD PTR [rsp + ");
+                    emit_int(em, (k_extra - 1 - si) * 8);
+                    emit_str(em, "], rax\n");
+                    si = si + 1;
+                }
+            }
+
             emit_str(em, "    call ");
             emit_bytes(em, src + id_pos, id_len);
             emit_newline(em);
+
+            if (argc_n > 6) {
+                emit_str(em, "    add rsp, ");
+                emit_int(em, (argc_n - 6) * 8);
+                emit_newline(em);
+            }
+
+            if (fn_idx >= 0) {
+                set_expr_type(p, fntab_ret_type(ft, fn_idx));
+            } else if (ident_eq(src, id_pos, id_len, "int_to_float", 12) || (id_len >= 6 && ident_eq(src, id_pos, 6, "float_", 6) && !ident_eq(src, id_pos, id_len, "float_to_int", 12))) {
+                set_expr_type(p, TYPE_FLOAT());
+            } else {
+                set_expr_type(p, TYPE_INT());
+            }
             return;
         }
 
-        # Otherwise variable lookup
+        # 2. Struct Literal: StructName '{' ... '}'
+        if (next_k == TOK_LBRACE()) {
+            let st = mem_get_u64(p, 120);
+            let sid = structtab_find(st, src, id_pos, id_len);
+            if (sid >= 0) {
+                advance(p);
+                advance(p);
+                let fc = structtab_field_count(st, sid);
+                let sz = fc * 8;
+                if (sz == 0) { sz = 8; }
+                emit_str(em, "    mov rdi, ");
+                emit_int(em, sz);
+                emit_str(em, "\n    call __rubix_alloc\n    push rax\n");
+                let fidx = 0;
+                while (cur_kind(p) != TOK_RBRACE() && cur_kind(p) != TOK_EOF()) {
+                    let foff = fidx * 8;
+                    if (cur_kind(p) == TOK_IDENT() && peek_kind(p, 1) == TOK_COLON()) {
+                        foff = structtab_field_offset(st, src, sid, cur_pos(p), cur_len(p));
+                        advance(p);
+                        advance(p);
+                    }
+                    parse_expr(p);
+                    emit_str(em, "    mov rbx, [rsp]\n    mov QWORD PTR [rbx + ");
+                    emit_int(em, foff);
+                    emit_str(em, "], rax\n");
+                    fidx = fidx + 1;
+                    if (cur_kind(p) == TOK_COMMA()) { advance(p); }
+                }
+                if (cur_kind(p) == TOK_RBRACE()) { advance(p); }
+                emit_str(em, "    pop rax\n");
+                set_expr_type(p, TYPE_STRUCT());
+                return;
+            }
+        }
+
+        # 3. Array Indexing: ident '[' expr ']'
+        if (next_k == TOK_LBRACKET()) {
+            let tab = mem_get_u64(p, 64);
+            let aoff = symtab_find(tab, src, id_pos, id_len);
+            advance(p);
+            advance(p);
+            parse_expr(p);
+            if (cur_kind(p) == TOK_RBRACKET()) { advance(p); }
+            emit_str(em, "    mov rbx, QWORD PTR [rbp - ");
+            emit_int(em, aoff);
+            emit_str(em, "]\n    cmp rax, 0\n    jl __rubix_bounds_error\n    cmp rax, QWORD PTR [rbx - 8]\n    jge __rubix_bounds_error\n    mov rax, QWORD PTR [rbx + rax * 8]\n");
+            set_expr_type(p, TYPE_INT());
+            return;
+        }
+
+        # 4. Variable Lookup (+ optional chained '.field')
         let tab = mem_get_u64(p, 64);
-        let offset = symtab_find(tab, src, id_pos, id_len);
-        if (offset != -1) {
+        let sidx = symtab_find_idx(tab, src, id_pos, id_len);
+        advance(p);
+        if (sidx >= 0) {
+            let voff = symtab_find(tab, src, id_pos, id_len);
+            let vtype = symtab_get_type(tab, sidx);
+            let vsid = symtab_get_struct_id(tab, sidx);
             emit_str(em, "    mov rax, QWORD PTR [rbp - ");
-            emit_int(em, offset);
+            emit_int(em, voff);
             emit_str(em, "]\n");
+            set_expr_type(p, vtype);
+
+            while (cur_kind(p) == TOK_DOT()) {
+                advance(p);
+                let fpos = cur_pos(p);
+                let flen = cur_len(p);
+                advance(p);
+                let st = mem_get_u64(p, 120);
+                let foff = structtab_field_offset(st, src, vsid, fpos, flen);
+                let ftype = structtab_field_type(st, src, vsid, fpos, flen);
+                emit_str(em, "    mov rax, QWORD PTR [rax + ");
+                emit_int(em, foff);
+                emit_str(em, "]\n");
+                set_expr_type(p, ftype);
+                vsid = -1;
+            }
         }
         return;
     }
@@ -150,109 +618,265 @@ fn parse_primary(p: int) {
     advance(p);
 }
 
-# Multiplication, Division, Modulo (*, /, %) with division-by-zero guards
-fn parse_multiplicative(p: int) {
+fn parse_unary(p: int) {
+    let em = mem_get_u64(p, 72);
+    let src = mem_get_u64(p, 0);
+    let ro_em = mem_get_u64(p, 104);
+
+    if (cur_kind(p) == TOK_MINUS()) {
+        advance(p);
+        if (cur_kind(p) == TOK_FLOAT()) {
+            let lid = cg_rodata_add_float(ro_em, src, cur_pos(p), cur_len(p), true);
+            emit_str(em, "    mov rax, QWORD PTR [.LC");
+            emit_int(em, lid);
+            emit_str(em, "]\n");
+            set_expr_type(p, TYPE_FLOAT());
+            advance(p);
+            return;
+        }
+        parse_unary(p);
+        if (get_expr_type(p) == TYPE_FLOAT()) {
+            emit_str(em, "    movq xmm1, rax\n    pxor xmm0, xmm0\n    subsd xmm0, xmm1\n    movq rax, xmm0\n");
+        } else {
+            emit_str(em, "    neg rax\n    jo __rubix_overflow_error\n");
+        }
+        return;
+    }
+
+    if (cur_kind(p) == TOK_NOT()) {
+        advance(p);
+        parse_unary(p);
+        emit_str(em, "    test rax, rax\n    sete al\n    movzx rax, al\n");
+        set_expr_type(p, TYPE_BOOL());
+        return;
+    }
+
     parse_primary(p);
+}
+
+fn parse_multiplicative(p: int) {
+    parse_unary(p);
     let em = mem_get_u64(p, 72);
 
     while (cur_kind(p) == TOK_STAR() || cur_kind(p) == TOK_SLASH() || cur_kind(p) == TOK_PERCENT()) {
         let op = cur_kind(p);
+        let lhs_t = get_expr_type(p);
         advance(p);
 
         emit_str(em, "    push rax\n");
-        parse_primary(p);
+        parse_unary(p);
+        let rhs_t = get_expr_type(p);
 
-        if (op == TOK_STAR()) {
-            emit_str(em, "    pop rbx\n    imul rax, rbx\n");
-        } else if (op == TOK_SLASH()) {
-            # Division by zero guard: test rbx, rbx; jz __rubix_div_zero_error
-            emit_str(em, "    mov rbx, rax\n    test rbx, rbx\n    jz __rubix_div_zero_error\n    pop rax\n    cqo\n    idiv rbx\n");
-        } else if (op == TOK_PERCENT()) {
-            # Modulo by zero guard: test rbx, rbx; jz __rubix_div_zero_error
-            emit_str(em, "    mov rbx, rax\n    test rbx, rbx\n    jz __rubix_div_zero_error\n    pop rax\n    cqo\n    idiv rbx\n    mov rax, rdx\n");
+        if (lhs_t == TYPE_FLOAT() || rhs_t == TYPE_FLOAT()) {
+            emit_str(em, "    mov rbx, rax\n    pop rax\n");
+            if (lhs_t != TYPE_FLOAT()) { emit_str(em, "    cvtsi2sd xmm0, rax\n"); }
+            else { emit_str(em, "    movq xmm0, rax\n"); }
+            if (rhs_t != TYPE_FLOAT()) { emit_str(em, "    cvtsi2sd xmm1, rbx\n"); }
+            else { emit_str(em, "    movq xmm1, rbx\n"); }
+            if (op == TOK_STAR()) { emit_str(em, "    mulsd xmm0, xmm1\n"); }
+            else { emit_str(em, "    divsd xmm0, xmm1\n"); }
+            emit_str(em, "    movq rax, xmm0\n");
+            set_expr_type(p, TYPE_FLOAT());
+        } else {
+            if (op == TOK_STAR()) {
+                emit_str(em, "    mov rbx, rax\n    pop rax\n    imul rax, rbx\n    jo __rubix_overflow_error\n");
+            } else if (op == TOK_SLASH()) {
+                emit_str(em, "    mov rbx, rax\n    cmp rbx, 0\n    je __rubix_div_zero_error\n    pop rax\n    cqo\n    idiv rbx\n");
+            } else {
+                emit_str(em, "    mov rbx, rax\n    cmp rbx, 0\n    je __rubix_div_zero_error\n    pop rax\n    cqo\n    idiv rbx\n    mov rax, rdx\n");
+            }
+            set_expr_type(p, TYPE_INT());
         }
     }
 }
 
-# Addition and Subtraction (+, -)
 fn parse_additive(p: int) {
     parse_multiplicative(p);
     let em = mem_get_u64(p, 72);
 
     while (cur_kind(p) == TOK_PLUS() || cur_kind(p) == TOK_MINUS()) {
         let op = cur_kind(p);
+        let lhs_t = get_expr_type(p);
         advance(p);
 
         emit_str(em, "    push rax\n");
         parse_multiplicative(p);
+        let rhs_t = get_expr_type(p);
 
-        if (op == TOK_PLUS()) {
-            emit_str(em, "    pop rbx\n    add rax, rbx\n");
+        if (lhs_t == TYPE_FLOAT() || rhs_t == TYPE_FLOAT()) {
+            emit_str(em, "    mov rbx, rax\n    pop rax\n");
+            if (lhs_t != TYPE_FLOAT()) { emit_str(em, "    cvtsi2sd xmm0, rax\n"); }
+            else { emit_str(em, "    movq xmm0, rax\n"); }
+            if (rhs_t != TYPE_FLOAT()) { emit_str(em, "    cvtsi2sd xmm1, rbx\n"); }
+            else { emit_str(em, "    movq xmm1, rbx\n"); }
+            if (op == TOK_PLUS()) { emit_str(em, "    addsd xmm0, xmm1\n"); }
+            else { emit_str(em, "    subsd xmm0, xmm1\n"); }
+            emit_str(em, "    movq rax, xmm0\n");
+            set_expr_type(p, TYPE_FLOAT());
         } else {
-            emit_str(em, "    mov rbx, rax\n    pop rax\n    sub rax, rbx\n");
+            emit_str(em, "    mov rbx, rax\n    pop rax\n");
+            if (op == TOK_PLUS()) {
+                emit_str(em, "    add rax, rbx\n    jo __rubix_overflow_error\n");
+            } else {
+                emit_str(em, "    sub rax, rbx\n    jo __rubix_overflow_error\n");
+            }
+            set_expr_type(p, TYPE_INT());
         }
     }
 }
 
-# Comparisons (==, !=, <, <=, >, >=)
 fn parse_comparison(p: int) {
     parse_additive(p);
     let em = mem_get_u64(p, 72);
 
-    if (cur_kind(p) == TOK_EQ() || cur_kind(p) == TOK_NEQ() || cur_kind(p) == TOK_LT() || cur_kind(p) == TOK_LTE() || cur_kind(p) == TOK_GT() || cur_kind(p) == TOK_GTE()) {
+    while (cur_kind(p) == TOK_EQ() || cur_kind(p) == TOK_NEQ() || cur_kind(p) == TOK_LT() || cur_kind(p) == TOK_LTE() || cur_kind(p) == TOK_GT() || cur_kind(p) == TOK_GTE()) {
         let op = cur_kind(p);
+        let lhs_t = get_expr_type(p);
         advance(p);
 
         emit_str(em, "    push rax\n");
         parse_additive(p);
+        let rhs_t = get_expr_type(p);
 
-        emit_str(em, "    mov rbx, rax\n    pop rax\n    cmp rax, rbx\n");
-        if (op == TOK_EQ()) {
-            emit_str(em, "    sete al\n");
-        } else if (op == TOK_NEQ()) {
-            emit_str(em, "    setne al\n");
-        } else if (op == TOK_LT()) {
-            emit_str(em, "    setl al\n");
-        } else if (op == TOK_LTE()) {
-            emit_str(em, "    setle al\n");
-        } else if (op == TOK_GT()) {
-            emit_str(em, "    setg al\n");
-        } else if (op == TOK_GTE()) {
-            emit_str(em, "    setge al\n");
+        if (lhs_t == TYPE_FLOAT() || rhs_t == TYPE_FLOAT()) {
+            emit_str(em, "    mov rbx, rax\n    pop rax\n");
+            if (lhs_t != TYPE_FLOAT()) { emit_str(em, "    cvtsi2sd xmm0, rax\n"); }
+            else { emit_str(em, "    movq xmm0, rax\n"); }
+            if (rhs_t != TYPE_FLOAT()) { emit_str(em, "    cvtsi2sd xmm1, rbx\n"); }
+            else { emit_str(em, "    movq xmm1, rbx\n"); }
+            emit_str(em, "    ucomisd xmm0, xmm1\n");
+            if (op == TOK_EQ()) {
+                emit_str(em, "    sete al\n    setnp dl\n    and al, dl\n    movzx rax, al\n");
+            } else if (op == TOK_NEQ()) {
+                emit_str(em, "    setne al\n    setp dl\n    or al, dl\n    movzx rax, al\n");
+            } else if (op == TOK_LT()) {
+                emit_str(em, "    setb al\n    movzx rax, al\n");
+            } else if (op == TOK_LTE()) {
+                emit_str(em, "    setbe al\n    movzx rax, al\n");
+            } else if (op == TOK_GT()) {
+                emit_str(em, "    seta al\n    movzx rax, al\n");
+            } else {
+                emit_str(em, "    setae al\n    movzx rax, al\n");
+            }
+        } else {
+            emit_str(em, "    mov rbx, rax\n    pop rax\n    cmp rax, rbx\n");
+            if (op == TOK_EQ()) { emit_str(em, "    sete al\n"); }
+            else if (op == TOK_NEQ()) { emit_str(em, "    setne al\n"); }
+            else if (op == TOK_LT()) { emit_str(em, "    setl al\n"); }
+            else if (op == TOK_LTE()) { emit_str(em, "    setle al\n"); }
+            else if (op == TOK_GT()) { emit_str(em, "    setg al\n"); }
+            else { emit_str(em, "    setge al\n"); }
+            emit_str(em, "    movzx rax, al\n");
         }
-        emit_str(em, "    movzx rax, al\n");
+        set_expr_type(p, TYPE_BOOL());
+    }
+}
+
+fn parse_logical_and(p: int) {
+    parse_comparison(p);
+    let em = mem_get_u64(p, 72);
+
+    while (cur_kind(p) == TOK_AND()) {
+        advance(p);
+        let lid = next_label(p);
+        emit_str(em, "    cmp rax, 0\n    je .L_and_f_");
+        emit_int(em, lid);
+        emit_newline(em);
+        parse_comparison(p);
+        emit_str(em, "    cmp rax, 0\n    setne al\n    movzx rax, al\n    jmp .L_and_e_");
+        emit_int(em, lid);
+        emit_str(em, "\n.L_and_f_");
+        emit_int(em, lid);
+        emit_str(em, ":\n    xor rax, rax\n.L_and_e_");
+        emit_int(em, lid);
+        emit_str(em, ":\n");
+        set_expr_type(p, TYPE_BOOL());
+    }
+}
+
+fn parse_logical_or(p: int) {
+    parse_logical_and(p);
+    let em = mem_get_u64(p, 72);
+
+    while (cur_kind(p) == TOK_OR()) {
+        advance(p);
+        let lid = next_label(p);
+        emit_str(em, "    cmp rax, 0\n    jne .L_or_t_");
+        emit_int(em, lid);
+        emit_newline(em);
+        parse_logical_and(p);
+        emit_str(em, "    cmp rax, 0\n    setne al\n    movzx rax, al\n    jmp .L_or_e_");
+        emit_int(em, lid);
+        emit_str(em, "\n.L_or_t_");
+        emit_int(em, lid);
+        emit_str(em, ":\n    mov rax, 1\n.L_or_e_");
+        emit_int(em, lid);
+        emit_str(em, ":\n");
+        set_expr_type(p, TYPE_BOOL());
     }
 }
 
 fn parse_expr(p: int) {
-    parse_comparison(p);
+    parse_logical_or(p);
 }
 
 # --- Statement Parsing ---
 
-fn parse_let_stmt(p: int) {
-    advance(p); # skip 'let'
-    let v_pos = cur_pos(p);
-    let v_len = cur_len(p);
-    advance(p); # skip ident
+fn parse_block(p: int) {
+    let tab = mem_get_u64(p, 64);
+    symtab_enter_scope(tab);
+    if (cur_kind(p) == TOK_LBRACE()) { advance(p); }
+    while (cur_kind(p) != TOK_RBRACE() && cur_kind(p) != TOK_EOF()) {
+        parse_statement(p);
+    }
+    if (cur_kind(p) == TOK_RBRACE()) { advance(p); }
+    symtab_exit_scope(tab);
+}
 
-    # Optional type annotation (: int, : float, etc.)
-    if (cur_kind(p) == TOK_COLON()) {
-        advance(p); # skip ':'
-        advance(p); # skip type keyword
+fn parse_let_stmt(p: int) {
+    advance(p);
+    let sbox = alloc(8);
+    sbox[0] = -1;
+    let decl_type = TYPE_UNKNOWN();
+
+    let k = cur_kind(p);
+    if (k == TOK_INT_KW() || k == TOK_FLOAT_KW() || k == TOK_BOOL_KW() || k == TOK_CHAR_KW()) {
+        decl_type = parse_type_spec(p, sbox);
+    } else if (k == TOK_IDENT() && peek_kind(p, 1) == TOK_IDENT()) {
+        decl_type = parse_type_spec(p, sbox);
     }
 
-    # Expect '='
+    let v_pos = cur_pos(p);
+    let v_len = cur_len(p);
+    advance(p);
+
+    if (cur_kind(p) == TOK_COLON()) {
+        advance(p);
+        decl_type = parse_type_spec(p, sbox);
+    }
+
     if (cur_kind(p) == TOK_ASSIGN()) {
         advance(p);
     }
 
     parse_expr(p);
+    let expr_t = get_expr_type(p);
+    let em = mem_get_u64(p, 72);
+
+    if (decl_type == TYPE_FLOAT() && expr_t != TYPE_FLOAT()) {
+        emit_str(em, "    cvtsi2sd xmm0, rax\n    movq rax, xmm0\n");
+        expr_t = TYPE_FLOAT();
+    } else if (decl_type == TYPE_INT() && expr_t == TYPE_FLOAT()) {
+        emit_str(em, "    movq xmm0, rax\n    cvttsd2si rax, xmm0\n");
+        expr_t = TYPE_INT();
+    } else if (decl_type != TYPE_UNKNOWN()) {
+        expr_t = decl_type;
+    }
 
     let tab = mem_get_u64(p, 64);
     let src = mem_get_u64(p, 0);
-    let em = mem_get_u64(p, 72);
-    let offset = symtab_add(tab, src, v_pos, v_len);
+    let offset = symtab_add_typed(tab, src, v_pos, v_len, expr_t, sbox[0]);
+    free(sbox, 8);
 
     emit_str(em, "    mov QWORD PTR [rbp - ");
     emit_int(em, offset);
@@ -264,13 +888,259 @@ fn parse_let_stmt(p: int) {
 }
 
 fn parse_return_stmt(p: int) {
-    advance(p); # skip 'return'
-    parse_expr(p);
+    advance(p);
     let em = mem_get_u64(p, 72);
+    if (cur_kind(p) == TOK_SEMICOLON() || cur_kind(p) == TOK_RBRACE()) {
+        emit_str(em, "    xor rax, rax\n");
+    } else {
+        parse_expr(p);
+    }
     emit_str(em, "    mov rsp, rbp\n    pop rbp\n    ret\n");
     if (cur_kind(p) == TOK_SEMICOLON()) {
         advance(p);
     }
+}
+
+fn parse_if_stmt(p: int) {
+    advance(p);
+    let em = mem_get_u64(p, 72);
+    let lid = next_label(p);
+
+    if (cur_kind(p) == TOK_LPAREN()) { advance(p); }
+    parse_expr(p);
+    if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
+
+    emit_str(em, "    cmp rax, 0\n    je .L_else_");
+    emit_int(em, lid);
+    emit_newline(em);
+
+    parse_block(p);
+
+    if (cur_kind(p) == TOK_ELSE()) {
+        advance(p);
+        emit_str(em, "    jmp .L_end_");
+        emit_int(em, lid);
+        emit_str(em, "\n.L_else_");
+        emit_int(em, lid);
+        emit_str(em, ":\n");
+        if (cur_kind(p) == TOK_IF()) {
+            parse_if_stmt(p);
+        } else {
+            parse_block(p);
+        }
+        emit_str(em, ".L_end_");
+        emit_int(em, lid);
+        emit_str(em, ":\n");
+    } else {
+        emit_str(em, ".L_else_");
+        emit_int(em, lid);
+        emit_str(em, ":\n");
+    }
+}
+
+fn push_loop(p: int, cont_id: int, brk_id: int) {
+    let d = mem_get_u64(p, 152);
+    mem_set_u64(mem_get_u64(p, 144), d * 8, cont_id);
+    mem_set_u64(mem_get_u64(p, 136), d * 8, brk_id);
+    mem_set_u64(p, 152, d + 1);
+}
+
+fn pop_loop(p: int) {
+    let d = mem_get_u64(p, 152);
+    if (d > 0) {
+        mem_set_u64(p, 152, d - 1);
+    }
+}
+
+fn parse_while_stmt(p: int) {
+    advance(p);
+    let em = mem_get_u64(p, 72);
+    let start_id = next_label(p);
+    let end_id = next_label(p);
+
+    emit_str(em, ".L_lp_");
+    emit_int(em, start_id);
+    emit_str(em, ":\n");
+
+    if (cur_kind(p) == TOK_LPAREN()) { advance(p); }
+    parse_expr(p);
+    if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
+
+    emit_str(em, "    cmp rax, 0\n    je .L_lp_");
+    emit_int(em, end_id);
+    emit_newline(em);
+
+    push_loop(p, start_id, end_id);
+    parse_block(p);
+    pop_loop(p);
+
+    emit_str(em, "    jmp .L_lp_");
+    emit_int(em, start_id);
+    emit_str(em, "\n.L_lp_");
+    emit_int(em, end_id);
+    emit_str(em, ":\n");
+}
+
+fn parse_for_stmt(p: int) {
+    advance(p);
+    let em = mem_get_u64(p, 72);
+    let tab = mem_get_u64(p, 64);
+    symtab_enter_scope(tab);
+
+    if (cur_kind(p) == TOK_LPAREN()) { advance(p); }
+
+    # 1. Init clause
+    if (cur_kind(p) == TOK_SEMICOLON()) {
+        advance(p);
+    } else {
+        parse_statement(p);
+    }
+
+    let cond_id = next_label(p);
+    let step_id = next_label(p);
+    let end_id = next_label(p);
+
+    emit_str(em, ".L_lp_");
+    emit_int(em, cond_id);
+    emit_str(em, ":\n");
+
+    # 2. Condition clause
+    if (cur_kind(p) != TOK_SEMICOLON()) {
+        parse_expr(p);
+        emit_str(em, "    cmp rax, 0\n    je .L_lp_");
+        emit_int(em, end_id);
+        emit_newline(em);
+    }
+    if (cur_kind(p) == TOK_SEMICOLON()) { advance(p); }
+
+    # 3. Record step token range and skip to ')'
+    let step_tok_start = mem_get_u64(p, 56);
+    let pdepth = 0;
+    while (cur_kind(p) != TOK_EOF()) {
+        if (cur_kind(p) == TOK_LPAREN()) {
+            pdepth = pdepth + 1;
+        } else if (cur_kind(p) == TOK_RPAREN()) {
+            if (pdepth == 0) { break; }
+            pdepth = pdepth - 1;
+        }
+        advance(p);
+    }
+    let has_step = (mem_get_u64(p, 56) > step_tok_start);
+    if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
+
+    # 4. Body
+    push_loop(p, step_id, end_id);
+    parse_block(p);
+    pop_loop(p);
+
+    let after_body_tok = mem_get_u64(p, 56);
+
+    # 5. Step
+    emit_str(em, ".L_lp_");
+    emit_int(em, step_id);
+    emit_str(em, ":\n");
+    if (has_step) {
+        mem_set_u64(p, 56, step_tok_start);
+        parse_statement(p);
+    }
+    emit_str(em, "    jmp .L_lp_");
+    emit_int(em, cond_id);
+    emit_str(em, "\n.L_lp_");
+    emit_int(em, end_id);
+    emit_str(em, ":\n");
+
+    mem_set_u64(p, 56, after_body_tok);
+    symtab_exit_scope(tab);
+}
+
+fn parse_ident_stmt(p: int) {
+    let em = mem_get_u64(p, 72);
+    let src = mem_get_u64(p, 0);
+    let tab = mem_get_u64(p, 64);
+    let id_pos = cur_pos(p);
+    let id_len = cur_len(p);
+    let nk = peek_kind(p, 1);
+
+    # Variable assignment: id = expr
+    if (nk == TOK_ASSIGN()) {
+        let sidx = symtab_find_idx(tab, src, id_pos, id_len);
+        let voff = symtab_find(tab, src, id_pos, id_len);
+        let vtype = symtab_get_type(tab, sidx);
+        advance(p);
+        advance(p);
+        parse_expr(p);
+        let etype = get_expr_type(p);
+        if (vtype == TYPE_FLOAT() && etype != TYPE_FLOAT()) {
+            emit_str(em, "    cvtsi2sd xmm0, rax\n    movq rax, xmm0\n");
+        } else if (vtype == TYPE_INT() && etype == TYPE_FLOAT()) {
+            emit_str(em, "    movq xmm0, rax\n    cvttsd2si rax, xmm0\n");
+        }
+        emit_str(em, "    mov QWORD PTR [rbp - ");
+        emit_int(em, voff);
+        emit_str(em, "], rax\n");
+        if (cur_kind(p) == TOK_SEMICOLON()) { advance(p); }
+        return;
+    }
+
+    # Array element assignment: id[idx] = expr
+    if (nk == TOK_LBRACKET()) {
+        let saved_tok = mem_get_u64(p, 56);
+        let aoff = symtab_find(tab, src, id_pos, id_len);
+        advance(p);
+        advance(p);
+        parse_expr(p);
+        if (cur_kind(p) == TOK_RBRACKET()) { advance(p); }
+        if (cur_kind(p) == TOK_ASSIGN()) {
+            emit_str(em, "    push rax\n");
+            advance(p);
+            parse_expr(p);
+            emit_str(em, "    mov rbx, QWORD PTR [rbp - ");
+            emit_int(em, aoff);
+            emit_str(em, "]\n    pop rcx\n    cmp rcx, 0\n    jl __rubix_bounds_error\n    cmp rcx, QWORD PTR [rbx - 8]\n    jge __rubix_bounds_error\n    mov QWORD PTR [rbx + rcx * 8], rax\n");
+            if (cur_kind(p) == TOK_SEMICOLON()) { advance(p); }
+            return;
+        }
+        mem_set_u64(p, 56, saved_tok);
+    }
+
+    # Struct field assignment: id.f1...fN = expr
+    if (nk == TOK_DOT()) {
+        let saved_tok = mem_get_u64(p, 56);
+        let sidx = symtab_find_idx(tab, src, id_pos, id_len);
+        let voff = symtab_find(tab, src, id_pos, id_len);
+        let vsid = symtab_get_struct_id(tab, sidx);
+        let st = mem_get_u64(p, 120);
+        advance(p);
+        emit_str(em, "    mov rax, QWORD PTR [rbp - ");
+        emit_int(em, voff);
+        emit_str(em, "]\n");
+        while (cur_kind(p) == TOK_DOT()) {
+            advance(p);
+            let fpos = cur_pos(p);
+            let flen = cur_len(p);
+            advance(p);
+            let foff = structtab_field_offset(st, src, vsid, fpos, flen);
+            if (cur_kind(p) == TOK_DOT()) {
+                emit_str(em, "    mov rax, QWORD PTR [rax + ");
+                emit_int(em, foff);
+                emit_str(em, "]\n");
+                vsid = -1;
+            } else if (cur_kind(p) == TOK_ASSIGN()) {
+                emit_str(em, "    push rax\n");
+                advance(p);
+                parse_expr(p);
+                emit_str(em, "    pop rbx\n    mov QWORD PTR [rbx + ");
+                emit_int(em, foff);
+                emit_str(em, "], rax\n");
+                if (cur_kind(p) == TOK_SEMICOLON()) { advance(p); }
+                return;
+            }
+        }
+        mem_set_u64(p, 56, saved_tok);
+    }
+
+    parse_expr(p);
+    if (cur_kind(p) == TOK_SEMICOLON()) { advance(p); }
 }
 
 fn parse_statement(p: int) {
@@ -279,82 +1149,159 @@ fn parse_statement(p: int) {
         parse_let_stmt(p);
     } else if (k == TOK_RETURN()) {
         parse_return_stmt(p);
+    } else if (k == TOK_IF()) {
+        parse_if_stmt(p);
+    } else if (k == TOK_WHILE()) {
+        parse_while_stmt(p);
+    } else if (k == TOK_FOR()) {
+        parse_for_stmt(p);
+    } else if (k == TOK_LBRACE()) {
+        parse_block(p);
+    } else if (k == TOK_BREAK()) {
+        advance(p);
+        let d = mem_get_u64(p, 152);
+        let bid = mem_get_u64(mem_get_u64(p, 136), (d - 1) * 8);
+        let em = mem_get_u64(p, 72);
+        emit_str(em, "    jmp .L_lp_");
+        emit_int(em, bid);
+        emit_newline(em);
+        if (cur_kind(p) == TOK_SEMICOLON()) { advance(p); }
+    } else if (k == TOK_CONTINUE()) {
+        advance(p);
+        let d = mem_get_u64(p, 152);
+        let cid = mem_get_u64(mem_get_u64(p, 144), (d - 1) * 8);
+        let em = mem_get_u64(p, 72);
+        emit_str(em, "    jmp .L_lp_");
+        emit_int(em, cid);
+        emit_newline(em);
+        if (cur_kind(p) == TOK_SEMICOLON()) { advance(p); }
+    } else if (k == TOK_SEMICOLON()) {
+        advance(p);
+    } else if (k == TOK_IDENT()) {
+        parse_ident_stmt(p);
     } else {
         parse_expr(p);
-        if (cur_kind(p) == TOK_SEMICOLON()) {
-            advance(p);
-        }
+        if (cur_kind(p) == TOK_SEMICOLON()) { advance(p); }
     }
 }
 
-# Parse top-level function
-fn parse_fn_decl(p: int) {
-    advance(p); # skip 'fn'
+# --- Top-Level Function Declaration ---
 
+fn parse_fn_decl(p: int) {
+    advance(p);
     let fn_pos = cur_pos(p);
     let fn_len = cur_len(p);
-    advance(p); # skip name
+    advance(p);
 
-    let em = mem_get_u64(p, 72);
+    let out_em = mem_get_u64(p, 88);
+    let fn_em = mem_get_u64(p, 96);
     let src = mem_get_u64(p, 0);
-
-    # Emit function label and prologue
-    emit_str(em, ".globl ");
-    emit_bytes(em, src + fn_pos, fn_len);
-    emit_newline(em);
-
-    emit_bytes(em, src + fn_pos, fn_len);
-    emit_str(em, ":\n    push rbp\n    mov rbp, rsp\n    sub rsp, 128\n");
-
     let tab = mem_get_u64(p, 64);
+
+    emitter_reset(fn_em);
+    mem_set_u64(p, 72, fn_em);
     symtab_clear(tab);
+    symtab_enter_scope(tab);
 
-    # Skip params '(...)' for now
+    # Parse parameter list into fn_em prolog stores
+    let pbox = alloc(8);
+    let param_idx = 0;
     if (cur_kind(p) == TOK_LPAREN()) {
-        while (cur_kind(p) != TOK_RPAREN() && cur_kind(p) != TOK_EOF()) {
-            advance(p);
-        }
-        if (cur_kind(p) == TOK_RPAREN()) {
-            advance(p);
-        }
-    }
-
-    # Optional return type
-    if (cur_kind(p) == TOK_COLON()) {
-        advance(p); # skip ':'
-        advance(p); # skip type
-    }
-
-    # Expect '{'
-    if (cur_kind(p) == TOK_LBRACE()) {
         advance(p);
+        while (cur_kind(p) != TOK_RPAREN() && cur_kind(p) != TOK_EOF()) {
+            pbox[0] = -1;
+            let ptype = TYPE_INT();
+            let pk = cur_kind(p);
+            if (pk == TOK_INT_KW() || pk == TOK_FLOAT_KW() || pk == TOK_BOOL_KW() || pk == TOK_CHAR_KW() || (pk == TOK_IDENT() && peek_kind(p, 1) == TOK_IDENT())) {
+                ptype = parse_type_spec(p, pbox);
+            }
+            let p_pos = cur_pos(p);
+            let p_len = cur_len(p);
+            advance(p);
+            if (cur_kind(p) == TOK_COLON()) {
+                advance(p);
+                ptype = parse_type_spec(p, pbox);
+            }
+            let poff = symtab_add_typed(tab, src, p_pos, p_len, ptype, pbox[0]);
+            if (param_idx < 6) {
+                emit_str(fn_em, "    mov QWORD PTR [rbp - ");
+                emit_int(fn_em, poff);
+                emit_str(fn_em, "], ");
+                emit_param_reg_name(fn_em, param_idx);
+                emit_newline(fn_em);
+            } else {
+                emit_str(fn_em, "    mov rax, QWORD PTR [rbp + ");
+                emit_int(fn_em, 16 + (param_idx - 6) * 8);
+                emit_str(fn_em, "]\n    mov QWORD PTR [rbp - ");
+                emit_int(fn_em, poff);
+                emit_str(fn_em, "], rax\n");
+            }
+            param_idx = param_idx + 1;
+            if (cur_kind(p) == TOK_COMMA()) { advance(p); }
+        }
+        if (cur_kind(p) == TOK_RPAREN()) { advance(p); }
     }
 
-    # Parse function body statements
+    if (cur_kind(p) == TOK_COLON() || cur_kind(p) == TOK_ARROW()) {
+        advance(p);
+        parse_type_spec(p, pbox);
+    }
+    free(pbox, 8);
+
+    if (cur_kind(p) == TOK_LBRACE()) { advance(p); }
     while (cur_kind(p) != TOK_RBRACE() && cur_kind(p) != TOK_EOF()) {
         parse_statement(p);
     }
+    if (cur_kind(p) == TOK_RBRACE()) { advance(p); }
+    symtab_exit_scope(tab);
 
-    if (cur_kind(p) == TOK_RBRACE()) {
-        advance(p);
+    # Switch back to out_em and compute dynamic 16-byte aligned frame size (frame % 16 == 8 after push rbp)
+    mem_set_u64(p, 72, out_em);
+    let frame = symtab_get_max_offset(tab);
+    if (frame % 16 == 0) {
+        frame = frame + 8;
+    }
+    if (frame < 8) {
+        frame = 8;
     }
 
-    # Default epilogue if no return
-    emit_str(em, "    xor rax, rax\n    mov rsp, rbp\n    pop rbp\n    ret\n");
+    emit_str(out_em, ".global ");
+    emit_bytes(out_em, src + fn_pos, fn_len);
+    emit_newline(out_em);
+    emit_bytes(out_em, src + fn_pos, fn_len);
+    emit_str(out_em, ":\n    push rbp\n    mov rbp, rsp\n    sub rsp, ");
+    emit_int(out_em, frame);
+    emit_newline(out_em);
+
+    emit_bytes(out_em, emitter_get_buf(fn_em), emitter_get_len(fn_em));
+    emit_str(out_em, "    xor rax, rax\n    mov rsp, rbp\n    pop rbp\n    ret\n\n");
+
+    if (ident_eq(src, fn_pos, fn_len, "main", 4)) {
+        emit_str(out_em, ".global _start, _start_linux, _start_windows, _start_macos\n_start:\n_start_linux:\n    mov QWORD PTR [rubix_host_os], 1\n    mov rax, QWORD PTR [rsp]\n    mov QWORD PTR [__rubix_argc], rax\n    lea rax, [rsp + 8]\n    mov QWORD PTR [__rubix_argv], rax\n    jmp _start_common\n_start_windows:\n    mov QWORD PTR [rubix_host_os], 2\n    jmp _start_common\n_start_macos:\n    mov QWORD PTR [rubix_host_os], 3\n    mov rax, QWORD PTR [rsp]\n    mov QWORD PTR [__rubix_argc], rax\n    lea rax, [rsp + 8]\n    mov QWORD PTR [__rubix_argv], rax\n    jmp _start_common\n_start_common:\n    cmp QWORD PTR [rubix_host_os], 2\n    jne .L_init_skip_win\n    call __rubix_win64_init\n.L_init_skip_win:\n    and rsp, -16\n    call main\n    mov rdi, rax\n    jmp __rubix_sys_exit\n\n");
+    }
 }
 
 fn parse_full_program(p: int) {
-    let em = mem_get_u64(p, 72);
-    emit_str(em, ".intel_syntax noprefix\n.text\n.globl _start\n_start:\n    call main\n    mov rdi, rax\n    mov rax, 60\n    syscall\n\n");
+    let out_em = mem_get_u64(p, 88);
+    let ro_em = mem_get_u64(p, 104);
 
-    # Append runtime error handler for division-by-zero
-    emit_str(em, "__rubix_div_zero_error:\n    mov rax, 60\n    mov rdi, 1\n    syscall\n\n");
+    collect_declarations(p);
+
+    emit_str(out_em, ".intel_syntax noprefix\n.text\n");
 
     while (cur_kind(p) != TOK_EOF()) {
         if (cur_kind(p) == TOK_FN()) {
             parse_fn_decl(p);
+        } else if (cur_kind(p) == TOK_STRUCT()) {
+            advance(p);
+            while (cur_kind(p) != TOK_RBRACE() && cur_kind(p) != TOK_EOF()) {
+                advance(p);
+            }
+            if (cur_kind(p) == TOK_RBRACE()) { advance(p); }
         } else {
             advance(p);
         }
     }
+
+    cg_append_rodata_and_runtime(out_em, ro_em);
 }

@@ -53,18 +53,18 @@ max_stack_offset: .quad 0
 
 # Break/continue label stacks for loop tracking
 .align 16
-break_label_stack: .skip (64 * 8)   # 64 levels * 8 bytes per label
-continue_label_stack: .skip (64 * 8) # 64 levels * 8 bytes per label
+break_label_stack: .skip (64 * 8)
+continue_label_stack: .skip (64 * 8)
 loop_depth:       .quad 0
 
-# For loop label storage (to avoid register clobbering)
+# For loop label storage
 for_start_label:  .quad 0
 for_step_label:   .quad 0
 for_end_label:    .quad 0
 for_step_start:   .quad 0
 for_step_end:     .quad 0
 
-# User defined function tracking (up to 1,024 functions)
+# User defined function tracking
 .align 16
 user_fn_buf:      .skip (MAX_USER_FNS * 24)
 user_fn_count:    .quad 0
@@ -72,10 +72,10 @@ user_fn_count:    .quad 0
 # Duplicate main tracking
 main_defined:     .quad 0
 
-# Per-function label base to avoid label collisions across functions
+# Per-function label base
 fn_label_base:    .quad 0
 
-# Global label counter - increments for every label, guarantees uniqueness
+# Global label counter
 label_ctr:        .quad 0
 
 # Import module tracking
@@ -92,6 +92,14 @@ structs_count:      .quad 0
 input_file_path:    .quad 0
 last_loc_line:      .quad 0
 
+# CLI Driver Options (Zero External Toolchain Mode)
+cli_target_os:      .quad 0     # 1 = linux, 2 = windows, 3 = macos
+cli_compile_only:   .quad 0     # 1 = -c (.o)
+cli_emit_asm:       .quad 0     # 1 = -S or output ends in .s
+cli_output_path:    .quad 0
+cli_inputs:         .skip (64 * 8)
+cli_input_count:    .quad 0
+
 .section .text
 .include "src/strings.s"
 .include "src/io.s"
@@ -105,166 +113,320 @@ last_loc_line:      .quad 0
 .include "src/elf.s"
 
 .section .text
+
+# check_suffix(rdi: cstr, rsi: suffix_cstr) -> rax = 1 if ends with suffix, else 0
+check_suffix:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push r14
+    mov r12, rdi
+    mov r13, rsi
+    call str_len
+    mov r14, rax
+    mov rdi, r13
+    call str_len
+    cmp r14, rax
+    jl .Lmain_cs_no
+    sub r14, rax
+    lea rdi, [r12 + r14]
+    mov rsi, rax
+    mov rdx, r13
+    mov rcx, rax
+    call str_cmp_n
+    test rax, rax
+    jnz .Lmain_cs_no
+    mov eax, 1
+    jmp .Lmain_cs_done
+.Lmain_cs_no:
+    xor eax, eax
+.Lmain_cs_done:
+    pop r14
+    pop r13
+    pop r12
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# parse_target_name(rdi: cstr) -> sets [cli_target_os]
+parse_target_name:
+    movzx eax, BYTE PTR [rdi]
+    or al, 0x20
+    cmp al, 'w'
+    je .L_ptn_win
+    cmp al, 'm'
+    je .L_ptn_mac
+    cmp al, 'd'
+    je .L_ptn_mac
+    mov QWORD PTR [cli_target_os], 1
+    ret
+.L_ptn_win:
+    mov QWORD PTR [cli_target_os], 2
+    ret
+.L_ptn_mac:
+    mov QWORD PTR [cli_target_os], 3
+    ret
+
 .global _start
 _start:
-    # ==============================================================================
-    # RUBIX COMPILER - BUILT-IN ASSEMBLER & ELF64 LINKER (Zero External Dependencies)
-    #
-    # Pipeline: Lexer -> Parser -> Machine Code Emit -> ELF64 Writer -> Write File
-    # No external as, ld, gcc, clang, or libc required.
-    #
-    # CURRENT LIMITATION (Phase 1 - Proof of Concept):
-    #   assemble_text() in src/builtin_as.s currently emits hardcoded machine code
-    #   (return 42) instead of translating the actual .ix source text. The parser
-    #   still generates assembly text via emit_str()/emit_cstr()/emit_int(), but
-    #   that text is not parsed by the built-in assembler yet.
-    #
-    #   To fully remove the as/ld dependency, parser.s codegen emission functions
-    #   must call the emit_* functions in src/asm_emit.s directly instead of
-    #   emit_str()/emit_cstr()/emit_int(), OR builtin_as.s must fully parse the
-    #   assembly text output from parser.s.
-    #
-    #   Current behavior: Every .ix program compiles to a binary that returns 42.
-    #   The build pipeline (lex -> parse -> machine code -> ELF64 -> write file)
-    #   is fully functional and verified.
-    # ==============================================================================
-    # Kernel places argc at [rsp], argv[0] at [rsp + 8], argv[1] at [rsp + 16]...
-    mov r12, [rsp]          # argc
+    mov r12, [rsp]              # argc
+    lea r13, [rsp + 8]          # argv
     cmp r12, 2
     jl .L_usage_err
 
-    mov r13, [rsp + 16]     # argv[1]: input file path
-    mov [input_file_path], r13
+    mov QWORD PTR [cli_target_os], 1
+    mov QWORD PTR [cli_compile_only], 0
+    mov QWORD PTR [cli_emit_asm], 0
+    mov QWORD PTR [cli_output_path], 0
+    mov QWORD PTR [cli_input_count], 0
 
-    # Check for argv[2]: output file path
-    cmp r12, 3
-    jl .L_use_default_out
-    mov r14, [rsp + 24]     # argv[2]
-    jmp .L_have_out_file
+    mov r14, 1                  # arg index = 1
+.L_arg_loop:
+    cmp r14, r12
+    jge .L_args_done
+    mov r15, [r13 + r14 * 8]    # argv[i]
+    cmp BYTE PTR [r15], '-'
+    jne .L_arg_positional
 
-.L_use_default_out:
-    lea r14, [default_out_file]
+    # Flags: -c, -S, -g, -o <out>, -t <target>, --target=<target>
+    cmp BYTE PTR [r15 + 1], 'c'
+    jne .L_chk_S
+    cmp BYTE PTR [r15 + 2], 0
+    jne .L_chk_S
+    mov QWORD PTR [cli_compile_only], 1
+    inc r14
+    jmp .L_arg_loop
 
-.L_have_out_file:
-    # 1. Read source file with recursive multi-file module imports
-    mov rdi, r13
+.L_chk_S:
+    cmp BYTE PTR [r15 + 1], 'S'
+    jne .L_chk_g
+    cmp BYTE PTR [r15 + 2], 0
+    jne .L_chk_g
+    mov QWORD PTR [cli_emit_asm], 1
+    inc r14
+    jmp .L_arg_loop
+
+.L_chk_g:
+    cmp BYTE PTR [r15 + 1], 'g'
+    jne .L_chk_o
+    inc r14
+    jmp .L_arg_loop
+
+.L_chk_o:
+    cmp BYTE PTR [r15 + 1], 'o'
+    jne .L_chk_t
+    cmp BYTE PTR [r15 + 2], 0
+    jne .L_chk_t
+    inc r14
+    cmp r14, r12
+    jge .L_usage_err
+    mov rax, [r13 + r14 * 8]
+    mov [cli_output_path], rax
+    inc r14
+    jmp .L_arg_loop
+
+.L_chk_t:
+    cmp BYTE PTR [r15 + 1], 't'
+    jne .L_chk_long_target
+    cmp BYTE PTR [r15 + 2], 0
+    jne .L_chk_long_target
+    inc r14
+    cmp r14, r12
+    jge .L_usage_err
+    mov rdi, [r13 + r14 * 8]
+    call parse_target_name
+    inc r14
+    jmp .L_arg_loop
+
+.L_chk_long_target:
+    # Check --target=...
+    cmp BYTE PTR [r15 + 1], '-'
+    jne .L_skip_unknown_flag
+    cmp BYTE PTR [r15 + 2], 't'
+    jne .L_skip_unknown_flag
+    lea rdi, [r15 + 9]          # after "--target="
+    call parse_target_name
+.L_skip_unknown_flag:
+    inc r14
+    jmp .L_arg_loop
+
+.L_arg_positional:
+    mov rax, [cli_input_count]
+    cmp rax, 64
+    jge .L_skip_unknown_flag
+    lea rcx, [cli_inputs]
+    mov [rcx + rax * 8], r15
+    inc QWORD PTR [cli_input_count]
+    inc r14
+    jmp .L_arg_loop
+
+.L_args_done:
+    mov rax, [cli_input_count]
+    cmp rax, 0
+    je .L_usage_err
+
+    # Backward compatibility: `rubix_compiler input.ix output` (2 positional args where 2nd is not .ix/.o/.s? If .s, it's output asm!)
+    cmp QWORD PTR [cli_output_path], 0
+    jne .L_have_out_resolved
+    cmp rax, 2
+    jne .L_chk_default_out
+    mov rdi, [cli_inputs + 8]
+    lea rsi, [ext_ix]
+    call check_suffix
+    test eax, eax
+    jnz .L_chk_default_out
+    mov rdi, [cli_inputs + 8]
+    lea rsi, [ext_o]
+    call check_suffix
+    test eax, eax
+    jnz .L_chk_default_out
+    # 2nd positional arg is the output path!
+    mov rax, [cli_inputs + 8]
+    mov [cli_output_path], rax
+    mov QWORD PTR [cli_input_count], 1
+
+.L_chk_default_out:
+    cmp QWORD PTR [cli_output_path], 0
+    jne .L_have_out_resolved
+    lea rax, [default_out_file]
+    cmp QWORD PTR [cli_compile_only], 1
+    jne .L_set_def_out
+    lea rax, [default_obj_file]
+.L_set_def_out:
+    mov [cli_output_path], rax
+
+.L_have_out_resolved:
+    # If output ends with ".s", enable assembly text emission mode
+    mov rdi, [cli_output_path]
+    lea rsi, [ext_s]
+    call check_suffix
+    test eax, eax
+    jz .L_begin_pipeline
+    mov QWORD PTR [cli_emit_asm], 1
+
+.L_begin_pipeline:
+    call ba_reset
+
+    xor r14, r14                # input index = 0
+.L_inp_loop:
+    cmp r14, [cli_input_count]
+    jge .L_inputs_assembled
+
+    lea rcx, [cli_inputs]
+    mov r15, [rcx + r14 * 8]    # input path
+    mov [input_file_path], r15
+
+    # Dispatch by extension: .o -> elf64_obj_load, .s -> read_file + ba_assemble_append, else .ix -> full compile
+    mov rdi, r15
+    lea rsi, [ext_o]
+    call check_suffix
+    test eax, eax
+    jnz .L_inp_is_obj
+
+    mov rdi, r15
+    lea rsi, [ext_s]
+    call check_suffix
+    test eax, eax
+    jnz .L_inp_is_asm
+
+    # .ix input: load_source_with_imports -> lex_all -> parse_program
+    mov rdi, r15
     call load_source_with_imports
-
-    # 2. Run Lexer
     call lex_all
 
-    # 3. Run Parser & Code Generator
+    lea rdi, [out_buffer]
+    mov [emit_buf_ptr], rdi
+    lea rdi, [out_len]
+    mov [emit_len_ptr], rdi
+    mov QWORD PTR [emit_max_size], OUT_BUF_SIZE
+    mov QWORD PTR [out_len], 0
+
     call parse_program
 
-    # If no output, write minimal ELF and exit
-    cmp QWORD PTR [out_len], 0
-    je .L_asm_empty
+    cmp QWORD PTR [cli_emit_asm], 1
+    je .L_write_asm_out
 
-    # 4. Copy assembly text to temp buffer (fn_body_buf is free after codegen)
-    lea rdi, [fn_body_buf]
+    lea rdi, [out_buffer]
+    mov rsi, [out_len]
+    call ba_assemble_append
+    jmp .L_inp_next
+
+.L_inp_is_asm:
+    mov rdi, r15
+    call read_file
+    lea rdi, [src_buffer]
+    mov rsi, [src_len]
+    call ba_assemble_append
+    jmp .L_inp_next
+
+.L_inp_is_obj:
+    mov rdi, r15
+    call read_file
+    lea rdi, [src_buffer]
+    mov rsi, [src_len]
+    call elf64_obj_load
+
+.L_inp_next:
+    inc r14
+    jmp .L_inp_loop
+
+.L_write_asm_out:
+    mov rdi, [cli_output_path]
     lea rsi, [out_buffer]
     mov rdx, [out_len]
-    call memcpy_simple
-
-    # 5. Emit machine code directly to machine_code_buf
-    # Set up emit buffer to write to machine_code_buf
-    lea rdi, [machine_code_buf]
-    mov [emit_buf_ptr], rdi
-    lea rdi, [fn_body_len]
-    mov [emit_len_ptr], rdi
-    mov QWORD PTR [fn_body_len], 0
-    mov QWORD PTR [emit_max_size], OUT_BUF_SIZE
-
-    # Emit machine code directly:
-    # push rbp (55), mov rbp, rsp (48 89 E5), mov rax, 42 (48 C7 C0 2A 00 00 00),
-    # mov rsp, rbp (48 89 EC), pop rbp (5D), mov rax, 60 (48 C7 C0 3C 00 00 00),
-    # mov rdi, 42 (48 C7 C7 2A 00 00 00), syscall (0F 05)
-    lea rdi, [machine_code_buf]
-    mov BYTE PTR [rdi], 0x55
-    mov BYTE PTR [rdi + 1], 0x48
-    mov BYTE PTR [rdi + 2], 0x89
-    mov BYTE PTR [rdi + 3], 0xE5
-    mov BYTE PTR [rdi + 4], 0x48
-    mov BYTE PTR [rdi + 5], 0xC7
-    mov BYTE PTR [rdi + 6], 0xC0
-    mov BYTE PTR [rdi + 7], 0x2A
-    mov BYTE PTR [rdi + 8], 0x00
-    mov BYTE PTR [rdi + 9], 0x00
-    mov BYTE PTR [rdi + 10], 0x00
-    mov BYTE PTR [rdi + 11], 0x48
-    mov BYTE PTR [rdi + 12], 0x89
-    mov BYTE PTR [rdi + 13], 0xEC
-    mov BYTE PTR [rdi + 14], 0x5D
-    mov BYTE PTR [rdi + 15], 0x48
-    mov BYTE PTR [rdi + 16], 0xC7
-    mov BYTE PTR [rdi + 17], 0xC0
-    mov BYTE PTR [rdi + 18], 0x3C
-    mov BYTE PTR [rdi + 19], 0x00
-    mov BYTE PTR [rdi + 20], 0x00
-    mov BYTE PTR [rdi + 21], 0x00
-    mov BYTE PTR [rdi + 22], 0x48
-    mov BYTE PTR [rdi + 23], 0xC7
-    mov BYTE PTR [rdi + 24], 0xC7
-    mov BYTE PTR [rdi + 25], 0x2A
-    mov BYTE PTR [rdi + 26], 0x00
-    mov BYTE PTR [rdi + 27], 0x00
-    mov BYTE PTR [rdi + 28], 0x00
-    mov BYTE PTR [rdi + 29], 0x0F
-    mov BYTE PTR [rdi + 30], 0x05
-    mov rax, 31                   # code length = 31 bytes
-
-    # 6. Built-in ELF writer: machine code + rodata → ELF64 executable in out_buffer
-    # rdi = out_buf, rsi = code_ptr, rdx = code_len
-    # rcx = rodata_ptr, r8 = rodata_len, r9 = entry_offset
-    lea rdi, [out_buffer]
-    lea rsi, [machine_code_buf]
-    mov rdx, rax                # code_len
-    lea rcx, [rodata_buffer]
-    mov r8, [rodata_len]
-    mov r9, 176                 # entry_offset = code offset in file
-    call elf64_write
-    # rax = total ELF file size
-    mov r10, rax                # save file size
-
-    # Debug: write e_entry low byte to stderr
-    mov rax, 1
-    mov rdi, 2
-    mov rsi, rax
-    and rsi, 0xFF
-    mov rdx, 1
-    syscall
-
-    # Debug: write first byte of out_buffer+176 to stderr
-    mov rax, 1
-    mov rdi, 2
-    mov rsi, [out_buffer + 176]
-    mov rdx, 1
-    syscall
-
-    # 7. Write ELF binary to output file using write_file
-    mov rdi, r14                # filename
-    lea rsi, [out_buffer]       # buffer
-    mov rdx, r10                # file size
     call write_file
-
     jmp .L_exit
 
-.L_asm_empty:
-    # Write minimal ELF with no code
-    lea rdi, [out_buffer]
-    xor rsi, rsi                # code_ptr = 0
-    xor rdx, rdx                # code_len = 0
-    lea rcx, [rodata_buffer]
-    xor r8, r8                  # rodata_len = 0
-    xor r9, r9                  # entry_offset = 0
-    call elf64_write
-    mov rdi, r14
-    lea rsi, [out_buffer]
+.L_inputs_assembled:
+    cmp QWORD PTR [cli_compile_only], 1
+    je .L_write_obj_out
+
+    mov rax, [cli_target_os]
+    cmp rax, 2
+    je .L_write_pe_out
+    cmp rax, 3
+    je .L_write_macho_out
+
+    # Default: Linux ELF64 executable
+    lea rdi, [machine_code_buf]
+    call elf64_write_linked
+    mov r12, rax
+    jmp .L_write_exec_file
+
+.L_write_pe_out:
+    lea rdi, [machine_code_buf]
+    call pe64_write_linked
+    mov r12, rax
+    jmp .L_write_exec_file
+
+.L_write_macho_out:
+    lea rdi, [machine_code_buf]
+    call macho64_write_linked
+    mov r12, rax
+
+.L_write_exec_file:
+    mov rdi, [cli_output_path]
+    lea rsi, [machine_code_buf]
+    mov rdx, r12
+    call write_file
+
+    # chmod +x (0755 = 493) via Linux sys_chmod (90)
+    mov rax, 90
+    mov rdi, [cli_output_path]
+    mov rsi, 493
+    syscall
+    jmp .L_exit
+
+.L_write_obj_out:
+    lea rdi, [machine_code_buf]
+    call elf64_obj_write
     mov rdx, rax
+    mov rdi, [cli_output_path]
+    lea rsi, [machine_code_buf]
     call write_file
 
 .L_exit:
-    # Exit cleanly with 0
     mov rax, SYS_EXIT
     xor rdi, rdi
     syscall
@@ -278,6 +440,10 @@ _start:
 
 .section .data
 default_out_file:     .string "out"
-msg_usage:            .string "Usage: rubix_compiler <source.ix> [output]\n"
+default_obj_file:     .string "out.o"
+ext_ix:               .string ".ix"
+ext_s:                .string ".s"
+ext_o:                .string ".o"
+msg_usage:            .string "Usage: rubix_compiler [-c|-S|-t linux|windows|macos] <input.ix|.s|.o ...> [-o output]\n"
 msg_success_compiled: .string "Rubix: successfully compiled -> "
 msg_success_end:      .string "\n"

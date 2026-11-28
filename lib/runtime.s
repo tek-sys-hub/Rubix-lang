@@ -8,11 +8,15 @@
 .globl __rubix_sys_mmap, __rubix_sys_munmap, __rubix_sys_exit
 .globl __rubix_print_int, __rubix_print_str, __rubix_print_char, __rubix_print_float
 .globl __rubix_alloc, __rubix_free
+.globl __rubix_win64_init
+.globl argc, argv, __rubix_argc, __rubix_argv
 .globl file_open, file_read, file_write, file_close
+.globl socket, connect, bind, listen, accept, send, recv, setsockopt_reuseaddr, sockaddr_in
 .globl str_len, str_cmp, str_copy, str_cat, puts
 .globl math_abs, math_min, math_max, math_pow, math_sqrt
+.globl float_add, float_sub, float_mul, float_div, float_to_int, int_to_float
 .globl mem_get_u8, mem_set_u8, mem_get_u32, mem_set_u32, mem_get_u64, mem_set_u64
-.globl __rubix_div_zero_error, __rubix_overflow_error
+.globl __rubix_div_zero_error, __rubix_overflow_error, __rubix_bounds_error
 
 # --- Universal OS Dispatchers ---
 
@@ -36,7 +40,13 @@ __rubix_sys_write:
     ret
 .L_usw_win:
     sub rsp, 48                 # Windows shadow space + 16 bytes local
+    cmp rdi, 2
+    jle .L_usw_win_stdout
+    mov rcx, rdi                # File handle from CreateFileA
+    jmp .L_usw_win_call
+.L_usw_win_stdout:
     mov rcx, [win_stdout_handle]
+.L_usw_win_call:
     mov r8, rdx                 # nNumberOfBytesToWrite
     mov rdx, rsi                # lpBuffer
     lea r9, [rsp + 40]          # lpNumberOfBytesWritten
@@ -83,6 +93,8 @@ __rubix_sys_read:
 __rubix_sys_open:
     push rbp
     mov rbp, rsp
+    cmp QWORD PTR [rubix_host_os], 2
+    je .L_uso_win
     cmp QWORD PTR [rubix_host_os], 3
     je .L_uso_mac
     mov rax, 2                  # Linux sys_open
@@ -96,10 +108,35 @@ __rubix_sys_open:
     mov rsp, rbp
     pop rbp
     ret
+.L_uso_win:
+    sub rsp, 64
+    mov rcx, rdi                # lpFileName
+    cmp rsi, 0
+    jne .L_uso_win_write
+    mov edx, 0x80000000         # GENERIC_READ
+    mov r8d, 1                  # FILE_SHARE_READ
+    xor r9, r9                  # lpSecurityAttributes = NULL
+    mov QWORD PTR [rsp + 32], 3 # OPEN_EXISTING
+    jmp .L_uso_win_call
+.L_uso_win_write:
+    mov edx, 0xC0000000         # GENERIC_READ | GENERIC_WRITE
+    mov r8d, 1                  # FILE_SHARE_READ
+    xor r9, r9                  # lpSecurityAttributes = NULL
+    mov QWORD PTR [rsp + 32], 2 # CREATE_ALWAYS
+.L_uso_win_call:
+    mov QWORD PTR [rsp + 40], 0x80 # FILE_ATTRIBUTE_NORMAL
+    mov QWORD PTR [rsp + 48], 0    # hTemplateFile = NULL
+    call [win_fn_CreateFileA]
+    add rsp, 64
+    mov rsp, rbp
+    pop rbp
+    ret
 
 __rubix_sys_close:
     push rbp
     mov rbp, rsp
+    cmp QWORD PTR [rubix_host_os], 2
+    je .L_usc_win
     cmp QWORD PTR [rubix_host_os], 3
     je .L_usc_mac
     mov rax, 3                  # Linux sys_close
@@ -110,6 +147,15 @@ __rubix_sys_close:
 .L_usc_mac:
     mov rax, 0x2000006          # macOS Darwin sys_close
     syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+.L_usc_win:
+    sub rsp, 32
+    mov rcx, rdi                # hObject
+    call [win_fn_CloseHandle]
+    xor rax, rax
+    add rsp, 32
     mov rsp, rbp
     pop rbp
     ret
@@ -268,6 +314,12 @@ __rubix_win64_init:
     lea rdi, [str_win_ExitProcess]
     call __rubix_win_get_proc
     mov [win_fn_ExitProcess], rax
+    lea rdi, [str_win_CreateFileA]
+    call __rubix_win_get_proc
+    mov [win_fn_CreateFileA], rax
+    lea rdi, [str_win_CloseHandle]
+    call __rubix_win_get_proc
+    mov [win_fn_CloseHandle], rax
     mov rcx, -11
     sub rsp, 32
     call [win_fn_GetStdHandle]
@@ -512,25 +564,36 @@ __rubix_print_float:
     pop rbp
     ret
 
-# --- Memory Allocation (Arena Sub-Allocator with OS Mmap Fallback) ---
+# --- Memory Allocation (16-Byte Length-Prefixed Arena Sub-Allocator + Mmap Fallback) ---
+# Header layout before returned pointer `p`:
+#   [p - 16]: total allocated byte size (including 16-byte header)
+#   [p - 8]:  element capacity = (requested_bytes + 7) >> 3  (used by bounds checker)
 
 __rubix_alloc:
     push rbp
     mov rbp, rsp
     push rbx
     push r12
+    push r13
 
-    mov r12, rdi            # requested size
+    mov r12, rdi            # requested size in bytes
+    cmp r12, 0
+    jg .L_alloc_pos_req
+    xor r12, r12
+    xor r13, r13            # 0 elements
+    jmp .L_alloc_calc_total
+.L_alloc_pos_req:
+    mov r13, r12
+    add r13, 7
+    shr r13, 3              # elem_capacity = ceil(requested_bytes / 8)
 
-    # Align size to 16 bytes: (size + 15) & ~15
+.L_alloc_calc_total:
+    # Align payload size to 16 bytes, then add 16-byte header
     add r12, 15
     and r12, -16
-    cmp r12, 0
-    jg .L_alloc_sz_ok
-    mov r12, 16
-.L_alloc_sz_ok:
+    add r12, 16             # total bytes including [total_size, elem_capacity] header
 
-    # If requested size > 32KB (32768), do a direct mmap
+    # If total size > 32KB (32768), do a direct mmap
     cmp r12, 32768
     jg .L_alloc_direct_mmap
 
@@ -546,7 +609,10 @@ __rubix_alloc:
 
     # Fits in current arena block
     mov [rubix_arena_ptr], rcx
-    # rax already has the allocated base pointer
+    mov [rax], r12          # [p - 16] = total_size
+    mov [rax + 8], r13      # [p - 8]  = elem_capacity
+    add rax, 16
+    pop r13
     pop r12
     pop rbx
     mov rsp, rbp
@@ -564,12 +630,16 @@ __rubix_alloc:
 
     # New block base is in rax
     mov rbx, rax
-    add rax, r12            # current arena ptr = base + requested size
+    add rax, r12            # current arena ptr = base + total_size
     mov [rubix_arena_ptr], rax
     add rbx, 65536          # arena end = base + 65536
     mov [rubix_arena_end], rbx
 
-    sub rax, r12            # return base pointer
+    sub rax, r12            # base pointer
+    mov [rax], r12          # [p - 16] = total_size
+    mov [rax + 8], r13      # [p - 8]  = elem_capacity
+    add rax, 16
+    pop r13
     pop r12
     pop rbx
     mov rsp, rbp
@@ -579,6 +649,14 @@ __rubix_alloc:
 .L_alloc_direct_mmap:
     mov rdi, r12
     call __rubix_sys_mmap
+    cmp rax, -1
+    je .L_alloc_failed
+    test rax, rax
+    jz .L_alloc_failed
+    mov [rax], r12          # [p - 16] = total_size
+    mov [rax + 8], r13      # [p - 8]  = elem_capacity
+    add rax, 16
+    pop r13
     pop r12
     pop rbx
     mov rsp, rbp
@@ -587,6 +665,7 @@ __rubix_alloc:
 
 .L_alloc_failed:
     xor rax, rax
+    pop r13
     pop r12
     pop rbx
     mov rsp, rbp
@@ -595,11 +674,235 @@ __rubix_alloc:
 
 __rubix_free:
     # rdi: ptr, rsi: size
+    test rdi, rdi
+    jz .L_free_done
+    mov rsi, [rdi - 16]     # total allocated bytes including 16-byte header
     cmp rsi, 32768
     jle .L_free_done        # Arena sub-allocations are retained in the block
+    sub rdi, 16
     jmp __rubix_sys_munmap
 .L_free_done:
     xor rax, rax
+    ret
+
+# --- CLI Arguments ---
+
+argc:
+    mov rax, [__rubix_argc]
+    ret
+
+argv:
+    mov rax, [__rubix_argv]
+    test rax, rax
+    jz .L_argv_empty
+    cmp rdi, 0
+    jl .L_argv_empty
+    cmp rdi, [__rubix_argc]
+    jge .L_argv_empty
+    mov rax, [rax + rdi * 8]
+    ret
+.L_argv_empty:
+    xor rax, rax
+    ret
+
+# --- Standard Library: BSD Sockets (Linux & macOS) ---
+
+socket:
+    push rbp
+    mov rbp, rsp
+    cmp QWORD PTR [rubix_host_os], 3
+    je .L_sock_mac
+    mov rax, 41                 # Linux sys_socket
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+.L_sock_mac:
+    mov rax, 0x2000061          # Darwin sys_socket
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+
+connect:
+    push rbp
+    mov rbp, rsp
+    cmp QWORD PTR [rubix_host_os], 3
+    je .L_conn_mac
+    mov rax, 42                 # Linux sys_connect
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+.L_conn_mac:
+    mov rax, 0x2000062          # Darwin sys_connect
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+
+accept:
+    push rbp
+    mov rbp, rsp
+    cmp QWORD PTR [rubix_host_os], 3
+    je .L_acc_mac
+    mov rax, 43                 # Linux sys_accept
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+.L_acc_mac:
+    mov rax, 0x200001e          # Darwin sys_accept
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+
+send:
+    # send(fd: rdi, buf: rsi, len: rdx, flags: rcx) -> sendto(..., NULL, 0)
+    push rbp
+    mov rbp, rsp
+    mov r10, rcx
+    xor r8, r8
+    xor r9, r9
+    cmp QWORD PTR [rubix_host_os], 3
+    je .L_send_mac
+    mov rax, 44                 # Linux sys_sendto
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+.L_send_mac:
+    mov rax, 0x2000085          # Darwin sys_sendto
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+
+recv:
+    # recv(fd: rdi, buf: rsi, len: rdx, flags: rcx) -> recvfrom(..., NULL, NULL)
+    push rbp
+    mov rbp, rsp
+    mov r10, rcx
+    xor r8, r8
+    xor r9, r9
+    cmp QWORD PTR [rubix_host_os], 3
+    je .L_recv_mac
+    mov rax, 45                 # Linux sys_recvfrom
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+.L_recv_mac:
+    mov rax, 0x200001d          # Darwin sys_recvfrom
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+
+bind:
+    push rbp
+    mov rbp, rsp
+    cmp QWORD PTR [rubix_host_os], 3
+    je .L_bind_mac
+    mov rax, 49                 # Linux sys_bind
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+.L_bind_mac:
+    mov rax, 0x2000068          # Darwin sys_bind
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+
+listen:
+    push rbp
+    mov rbp, rsp
+    cmp QWORD PTR [rubix_host_os], 3
+    je .L_listen_mac
+    mov rax, 50                 # Linux sys_listen
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+.L_listen_mac:
+    mov rax, 0x200006a          # Darwin sys_listen
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+
+setsockopt_reuseaddr:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 16
+    mov DWORD PTR [rbp - 8], 1
+    cmp QWORD PTR [rubix_host_os], 3
+    je .L_sso_mac
+    mov rsi, 1                  # SOL_SOCKET (Linux)
+    mov rdx, 2                  # SO_REUSEADDR (Linux)
+    lea r10, [rbp - 8]
+    mov r8, 4
+    mov rax, 54                 # Linux sys_setsockopt
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+.L_sso_mac:
+    mov rsi, 0xffff             # SOL_SOCKET (Darwin)
+    mov rdx, 0x0004             # SO_REUSEADDR (Darwin)
+    lea r10, [rbp - 8]
+    mov r8, 4
+    mov rax, 0x2000069          # Darwin sys_setsockopt
+    syscall
+    mov rsp, rbp
+    pop rbp
+    ret
+
+# sockaddr_in(port: int, ip_host_u32: int) -> heap ptr to 16-byte struct sockaddr_in
+sockaddr_in:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    mov r12, rdi                # port (host byte order)
+    mov r13, rsi                # ipv4 (host byte order, e.g. 0x7f000001 = 2130706433)
+    mov rdi, 16
+    call __rubix_alloc
+    mov QWORD PTR [rax], 0
+    mov QWORD PTR [rax + 8], 0
+    cmp QWORD PTR [rubix_host_os], 3
+    je .L_sin_mac
+    mov BYTE PTR [rax], 2       # AF_INET = 2 (little-endian u16)
+    jmp .L_sin_port
+.L_sin_mac:
+    mov BYTE PTR [rax], 16      # sin_len = 16
+    mov BYTE PTR [rax + 1], 2   # sin_family = AF_INET
+.L_sin_port:
+    # htons(r12) -> [rax + 2], [rax + 3]
+    mov rcx, r12
+    shr rcx, 8
+    mov [rax + 2], cl
+    mov rcx, r12
+    mov [rax + 3], cl
+    # htonl(r13) -> [rax + 4..7]
+    mov rcx, r13
+    shr rcx, 24
+    mov [rax + 4], cl
+    mov rcx, r13
+    shr rcx, 16
+    mov [rax + 5], cl
+    mov rcx, r13
+    shr rcx, 8
+    mov [rax + 6], cl
+    mov rcx, r13
+    mov [rax + 7], cl
+    pop r13
+    pop r12
+    mov rsp, rbp
+    pop rbp
     ret
 
 # --- Standard Library: File I/O ---
@@ -868,6 +1171,13 @@ __rubix_overflow_error:
     mov rdi, 1
     jmp __rubix_sys_exit
 
+__rubix_bounds_error:
+    lea rdi, [.L_msg_bounds]
+    mov rsi, 41
+    call __rubix_print_str
+    mov rdi, 1
+    jmp __rubix_sys_exit
+
 .L_fcmp_unordered:
     xor rax, rax
     ret
@@ -877,12 +1187,16 @@ __rubix_overflow_error:
     .string "Rubix Runtime Error: division by zero\n"
 .L_msg_overflow:
     .string "Rubix Runtime Error: integer overflow\n"
+.L_msg_bounds:
+    .string "Rubix Runtime Error: index out of bounds\n"
 str_win_GetStdHandle: .string "GetStdHandle\0"
 str_win_WriteFile:    .string "WriteFile\0"
 str_win_ReadFile:     .string "ReadFile\0"
 str_win_VirtualAlloc: .string "VirtualAlloc\0"
 str_win_VirtualFree:  .string "VirtualFree\0"
 str_win_ExitProcess:  .string "ExitProcess\0"
+str_win_CreateFileA:  .string "CreateFileA\0"
+str_win_CloseHandle:  .string "CloseHandle\0"
 
 .data
 .align 8
@@ -891,6 +1205,8 @@ rubix_host_os:        .quad 1
 
 .bss
 .align 8
+__rubix_argc:         .quad 0
+__rubix_argv:         .quad 0
 win_stdout_handle:    .quad 0
 win_kernel32_base:    .quad 0
 win_addr_functions:   .quad 0
@@ -903,5 +1219,7 @@ win_fn_ReadFile:      .quad 0
 win_fn_VirtualAlloc:  .quad 0
 win_fn_VirtualFree:   .quad 0
 win_fn_ExitProcess:   .quad 0
+win_fn_CreateFileA:   .quad 0
+win_fn_CloseHandle:   .quad 0
 rubix_arena_ptr:      .quad 0
 rubix_arena_end:      .quad 0

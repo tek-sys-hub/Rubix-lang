@@ -232,6 +232,38 @@ load_file_recursive:
     jge .L_scan_imp_done
 
     movzx rax, BYTE PTR [r15]
+    # Skip '#' comments until newline
+    cmp rax, '#'
+    jne .L_scan_chk_str
+.L_scan_skip_comment:
+    inc r15
+    cmp r15, rbx
+    jge .L_scan_imp_done
+    cmp BYTE PTR [r15], 10
+    jne .L_scan_skip_comment
+    inc r15
+    jmp .L_scan_imp_loop
+
+.L_scan_chk_str:
+    # Skip string literals "..." so strings containing 'import "' are ignored
+    cmp rax, '"'
+    jne .L_scan_chk_imp
+    inc r15
+.L_scan_skip_str:
+    cmp r15, rbx
+    jge .L_scan_imp_done
+    movzx rax, BYTE PTR [r15]
+    cmp rax, '\\'
+    jne .L_scan_skip_str_q
+    add r15, 2
+    jmp .L_scan_skip_str
+.L_scan_skip_str_q:
+    inc r15
+    cmp rax, '"'
+    jne .L_scan_skip_str
+    jmp .L_scan_imp_loop
+
+.L_scan_chk_imp:
     cmp rax, 'i'
     jne .L_scan_next_char
 
